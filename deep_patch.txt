@@ -1,0 +1,66 @@
+Accepted—the reviewer is right, and it's the only remaining contradiction. `selftest` should verify that the machinery works (smoke FLOP total, calibration→3-check→report flow, expected structure), not whether the 10% timing threshold passes on noisy sub-millisecond sizes. Timing accuracy is what `validate` is for.
+
+Replace `run_selftest()` in `deep.py` with this:
+
+```python
+def run_selftest():
+    # 1. in-process smoke: pure shape counting, no tensors
+    counts = count(1, 64, 128, 4)
+    expected = [
+        "0:norm", "1:matmul", "2:silu", "3:matmul",
+        "4:mul", "5:matmul", "6:add",
+    ]
+    if list(counts.keys()) != expected:
+        sys.exit(f"smoke: keys {list(counts.keys())} != {expected}")
+    total_flops = sum(v["flops"] for v in counts.values())
+    if total_flops != 50112:
+        sys.exit(f"smoke: total flops {total_flops} != 50112")
+    print(f"smoke ok: {len(counts)} ops, total flops {total_flops}")
+
+    # 2. small-size calibrate/3-check flow: verify machinery and report structure.
+    # Timing accuracy is NOT asserted here; small sizes are noisy. That is `validate`'s job.
+    env = os.environ.copy()
+    env["H"] = "512"
+    env["I"] = "1024"
+    report = _flow(
+        "selftest_calib.json", "selftest_report.json", env, "selftest",
+        print_children=False,
+    )
+
+    checks = report.get("checks", [])
+    if len(checks) != 3:
+        sys.exit(f"selftest: expected 3 check results, got {len(checks)}")
+
+    seen = set()
+    for c in checks:
+        for e in c.get("batches", []):
+            seen.add(e["batch"])
+            if e.get("sum_error") is None:
+                sys.exit(f"selftest: missing sum_error for batch {e['batch']}")
+            if e.get("whole_ms", 0) <= 0:
+                sys.exit(f"selftest: missing whole_ms for batch {e['batch']}")
+            if e.get("how") not in ("calibrated size", "interpolated"):
+                sys.exit(f"selftest: bad label {e.get('how')!r} for batch {e['batch']}")
+
+    if seen != set(REPEAT_BATCHES):
+        sys.exit(f"selftest: unexpected batch set {seen}")
+    if report.get("calibration_batches") != CAL_BATCHES:
+        sys.exit(f"selftest: unexpected calibration batches {report.get('calibration_batches')}")
+    if report["summary"].get("whole_block_prediction") != "not claimed; measured only":
+        sys.exit("selftest: whole-block prediction label changed")
+
+    print("selftest ok (structure verified; timing claim is tested by `validate` at full size)")
+```
+
+Everything else stays as is. `validate` keeps the 10% rule and `sys.exit(0 if passed else 1)`; `selftest` no longer fails on timing noise.
+
+Run once:
+
+```bash
+python3 -m py_compile deep.py
+python3 deep.py selftest
+export H=2048 I=7168
+python3 deep.py validate
+```
+
+After that, freeze it. No attention benchmark, no compiler, no further architecture — the README claim stays the narrow measured one on AMD EPYC 9V74.
