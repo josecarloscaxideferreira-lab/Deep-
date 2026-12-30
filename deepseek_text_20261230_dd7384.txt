@@ -1,0 +1,5 @@
+def count(batch,H,I,itemsize):
+  log=[]
+  w={... Count(s,log,itemsize)}
+  ffn(Count((batch,H),log,itemsize), w)
+  return {k:{"flops":f,"bytes":b} for k,f,b in log}

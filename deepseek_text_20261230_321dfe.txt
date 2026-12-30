@@ -1,0 +1,4 @@
+CALIB_VERSION = 2
+DTYPE_NAME = os.environ.get("DTYPE","float32")
+...
+itemsize = torch.tensor([], dtype=dtype).element_size()

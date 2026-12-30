@@ -1,0 +1,4 @@
+if b < ns[0] or b > ns[-1]: exit...
+pred_sum = sum(float(np.interp(b, ns, [saved_ops[n][k] for n in ns])) for k in keys)
+sum_err = pred_sum/total -1
+whole_drift = (whole/saved_whole[b]-1) if b in saved_whole else None

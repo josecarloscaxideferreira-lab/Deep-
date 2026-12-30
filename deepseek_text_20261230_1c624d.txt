@@ -1,0 +1,1 @@
+{"mode":"check","setup":setup,"batches":[{"batch":b,"sum_ms":..., "whole_ms":...,"sum_error":..., "whole_drift": ... or null, "how": ..., "achieved_gflops":..., "achieved_gbps":..., "per_op": [{key, ms, flops, bytes}]}], "max_holdout_sum_err": ...}

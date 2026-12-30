@@ -1,0 +1,36 @@
+def run_validate():
+  H=..., I=... from env inside main before? validate executed in main after computing H,I etc; but validate needs spawn with same env; use os.environ copy.
+  # remove calib file to ensure fresh? calibrate overwrites; but old format would be overwritten anyway. Maybe remove first: if os.path.exists(CALIB_FILE): os.remove(CALIB_FILE) 
+  print("== calibrate ==")
+  cp = subprocess.run([sys.executable, __file__, "calibrate", *map(str,DEFAULT_CAL)], env=os.environ.copy(), capture_output=True, text=True)
+  print(cp.stdout.strip()); if cp.returncode: print(cp.stderr); sys.exit(...)
+  checks=[]
+  for i in range(1,4):
+     print(f"== check {i} ==")
+     cp = subprocess.run([sys.executable, __file__, "check", "--json", *map(str,DEFAULT_REPEAT)], env=os.environ.copy(), capture_output=True, text=True)
+     if cp.returncode: print(cp.stderr); exit
+     line = [ln for ln in cp.stdout.splitlines() if ln.strip()][-1]
+     data = json.loads(line)
+     checks.append(data)
+     for e in data["batches"]:
+        wd = f"{e['whole_drift']:+.0%}" if e.get("whole_drift") is not None else "n/a"
+        print(f" batch {e['batch']:3}: sum err {e['sum_error']:+.0%}  whole {e['whole_ms']:.2f} ms  whole drift {wd}  ({e['how']})")
+  # aggregate
+  calibrated_set = set(json.load(open(CALIB_FILE))["ops"].keys())? keys are strings; use ints
+  holdout_sum_errs=[]; repeat_sum_errs=[]; whole_drifts=[]
+  for data in checks:
+    for e in data["batches"]:
+      if e["how"]=="interpolated": holdout_sum_errs.append(abs(e["sum_error"]))
+      else: repeat_sum_errs.append(abs(e["sum_error"]))
+      if e.get("whole_drift") is not None: whole_drifts.append(abs(e["whole_drift"]))
+  max_holdout = max(holdout_sum_errs, default=0)
+  max_repeat = max(repeat_sum_errs, default=0)
+  max_whole_drift = max(whole_drifts, default=0)
+  passed = max_holdout <= 0.10 and max_repeat <= 0.10
+  report = {... setup, checks, summary {...}, verdict}
+  json.dump(report, open(REPORT_FILE,"w"), indent=2, sort_keys=True)
+  print final lines:
+  print(f"max holdout sum error: {max_holdout:.1%}; max repeat sum error: {max_repeat:.1%}; max whole drift at calibrated batch: {max_whole_drift:.1%}")
+  if passed: print("OP-SUM CLAIM: PASS ...") else: print("OP-SUM CLAIM: FAIL ...")
+  print("Whole-block prediction: not claimed (measured only).")
+  if max_whole_drift > 0.10: print("NOTE: whole-block direct measurement drifted >10% at a calibrated batch; timing unstable for whole-block.")

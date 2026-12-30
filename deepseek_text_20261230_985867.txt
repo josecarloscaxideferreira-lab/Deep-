@@ -1,0 +1,9 @@
+if __name__ == "__main__":
+    argv=...
+    if not argv: usage
+    mode=argv[0]
+    if mode=="validate":
+       run_validate()
+       sys.exit(0)
+    # rest for calibrate/check needs nums
+    ...

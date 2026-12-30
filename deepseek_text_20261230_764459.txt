@@ -1,0 +1,19 @@
+for b in batches:
+    x=random(b,H)
+    passes=[timed(x,w) for _ in range(3)]
+    out=passes[0][0]
+    keys=list(passes[0][1].keys())
+    times={k: sorted(p[1][k] for p in passes)[1] for k in keys}
+    sums=[sum(p[1].values()) for p in passes]
+    counts=count(b,H,I,itemsize)
+    assert set(counts)==set(keys)
+    total=sum(times.values())
+    total_flops=sum(counts[k]["flops"] for k in keys)
+    total_bytes=sum(counts[k]["bytes"] for k in keys)
+    whole=measure(lambda: ffn(x,w))
+    tol = 1e-5 if dtype==torch.float32 else 1e-2
+    assert torch.allclose(out, ffn(x,w), rtol=tol), ...
+    per_op = [{"key":k,"ms":times[k]*1e3,"flops":counts[k]["flops"],"bytes":counts[k]["bytes"],
+               "gflops": counts[k]["flops"]/times[k]/1e9 if times[k]>0 else None,
+               "gbps": counts[k]["bytes"]/times[k]/1e9 if times[k]>0 else None,
+               "intensity": counts[k]["flops"]/counts[k]["bytes"] if counts[k]["bytes"] else None} for k in keys]

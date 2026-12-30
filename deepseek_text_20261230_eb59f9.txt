@@ -1,0 +1,15 @@
+import os, sys, json, platform, time, subprocess, math
+for var in ...: os.environ[var]="1"
+import numpy as np
+import torch
+
+CALIB_VERSION = 2
+CALIB_FILE = "torch_calib.json"
+REPORT_FILE = "report.json"
+DEFAULT_CAL = [1, 8, 48]
+DEFAULT_REPEAT = [8, 12, 24]
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+def sync(): ...
+def cpu_model(): ...
+...

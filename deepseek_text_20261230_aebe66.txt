@@ -1,0 +1,2 @@
+export H=2048 I=7168
+python3 blocks_torch.py validate

@@ -1,0 +1,5 @@
+argv = sys.argv[1:]
+if not argv: usage
+mode = argv[0]
+json_out = "--json" in argv
+nums = [int(a) for a in argv[1:] if not a.startswith("--")]
