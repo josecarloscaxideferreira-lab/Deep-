@@ -1,0 +1,792 @@
+From 3f78ef21671838159ea6dda8a9c063b2fbb20c10 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 19:51:46 +0000
+Subject: [PATCH 1/2] selftest: check structure only; leave the timing claim to
+ validate
+
+---
+ deep.py | 33 ++++++++++++++++++++++++++++-----
+ 1 file changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/deep.py b/deep.py
+index 8e7fa80..3c02e66 100644
+--- a/deep.py
++++ b/deep.py
+@@ -405,16 +405,39 @@ def run_selftest():
+         sys.exit(f"smoke: total flops {total_flops} != 50112")
+     print(f"smoke ok: {len(counts)} ops, total flops {total_flops}")
+ 
+-    # 2. small-size calibrate/3-check flow to verify machinery end-to-end
++    # 2. small-size calibrate/3-check flow: verify machinery and report structure.
++    # Timing accuracy is NOT asserted here; small sizes are noisy. That is `validate`'s job.
+     env = os.environ.copy()
+     env["H"] = "512"
+     env["I"] = "1024"
+     report = _flow(
+-        "selftest_calib.json", "selftest_report.json", env, "selftest", print_children=False
++        "selftest_calib.json", "selftest_report.json", env, "selftest",
++        print_children=False,
+     )
+-    if not report["summary"]["op_sum_claim_passed"]:
+-        sys.exit("selftest: claim did not pass at small size (may be noise; retry)")
+-    print("selftest ok")
++
++    checks = report.get("checks", [])
++    if len(checks) != 3:
++        sys.exit(f"selftest: expected 3 check results, got {len(checks)}")
++
++    seen = set()
++    for c in checks:
++        for e in c.get("batches", []):
++            seen.add(e["batch"])
++            if e.get("sum_error") is None:
++                sys.exit(f"selftest: missing sum_error for batch {e['batch']}")
++            if e.get("whole_ms", 0) <= 0:
++                sys.exit(f"selftest: missing whole_ms for batch {e['batch']}")
++            if e.get("how") not in ("calibrated size", "interpolated"):
++                sys.exit(f"selftest: bad label {e.get('how')!r} for batch {e['batch']}")
++
++    if seen != set(REPEAT_BATCHES):
++        sys.exit(f"selftest: unexpected batch set {seen}")
++    if report.get("calibration_batches") != CAL_BATCHES:
++        sys.exit(f"selftest: unexpected calibration batches {report.get('calibration_batches')}")
++    if report["summary"].get("whole_block_prediction") != "not claimed; measured only":
++        sys.exit("selftest: whole-block prediction label changed")
++
++    print("selftest ok (structure verified; timing claim is tested by `validate` at full size)")
+ 
+ 
+ def run_validate():
+-- 
+2.43.0
+
+
+From a51650108dc8ce36e8cb5c071d47f56f61755731 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:03:30 +0000
+Subject: [PATCH 2/2] Predict and judge whole-block time; report baselines;
+ state actual status
+
+---
+ README.md |  43 ++--
+ deep.py   | 621 +++++++++++++++---------------------------------------
+ 2 files changed, 201 insertions(+), 463 deletions(-)
+
+diff --git a/README.md b/README.md
+index fa80b93..47e6f4e 100644
+--- a/README.md
++++ b/README.md
+@@ -1,12 +1,31 @@
+-## Claim
+-
+-On the stated AMD EPYC 9V74 CPU setup (PyTorch 2.10.0+cpu, one thread,
+-H=2048, I=7168, float32, independent weights), operation-sum predictions
+-were within 6% at uncalibrated batch sizes 12 and 24 across three fresh
+-check processes. Whole-block execution was measured directly; no whole-block
+-prediction claim is made. GPU execution is unvalidated.
+-
+-Per-operation FLOPs use fixed accounting conventions: rmsnorm 4 per element,
+-silu 4, multiply/add 1, matmul 2 per multiply-add. Reported `achieved_gbps`
+-is effective logical bandwidth (tensor read+write traffic), not hardware
+-memory bandwidth.
+\ No newline at end of file
++# deep.py
++
++Predicts the CPU run time of one feed-forward block at batch sizes that were
++not measured, by interpolating between measured whole-block times.
++
++    python3 deep.py selftest   # structure and pass/fail logic only
++    python3 deep.py validate   # the claim run; writes report.json
++
++## Claim being tested
++
++Calibrated at batches 1, 8, 16, 32 and 48, every prediction at 12, 24 and 40
++(and at 8, as a repeat) is within 10% across three fresh processes.
++
++## Status
++
++Not established. On a shared one-core Intel Xeon (PyTorch 2.10.0, CUDA build
++on CPU, H=2048, I=7168), three of five runs passed. One failed with a worst
++error of 25%, and one with 101% after the machine's speed changed between
++processes. Five calibration points and batch 40 were chosen after an earlier
++three-point version had been run, so treat these figures as exploratory.
++
++For comparison, worst errors in the three passing runs were 5-10% for
++interpolation, 15-19% for the nearest calibrated batch and about 70% for time
++proportional to batch size.
++
++An earlier version reported 6% on an AMD EPYC 9V74. That figure concerned the
++sum of operations timed one at a time, not the block, and no report file was
++committed.
++
++This is a measurement script for one block on one machine. It is not a
++serving simulator or a compiler, and no GPU has been tested.
+diff --git a/deep.py b/deep.py
+index 3c02e66..6ff48fe 100644
+--- a/deep.py
++++ b/deep.py
+@@ -1,28 +1,19 @@
+-"""deep.py — one block, one file: run, count, time, calibrate, predict op-sum.
+-
+-Modes:
+-  python3 deep.py selftest
+-      In-process smoke check + small-size calibrate/3-check flow.
+-      Uses selftest_calib.json / selftest_report.json. Verifies the machinery,
+-      makes no performance claim.
+-
+-  python3 deep.py validate
+-      Real claim run: calibrate on [1, 8, 48], three fresh `check` processes
+-      on [8, 12, 24], apply the 10% rule, write report.json atomically.
+-      H, I from env (defaults 2048, 7168).
+-
+-  python3 deep.py calibrate 1 8 48
+-  python3 deep.py check [--json] 8 12 24
+-
+-Env:
+-  H, I        layer sizes (defaults 2048, 7168)
+-  DTYPE       float32 | float16 | bfloat16 (default float32)
+-  SHARED=1    one shared weight buffer (less memory, less realistic)
+-  CALIB_FILE  calibration path (default torch_calib.json)
+-  REPORT_FILE report path (default report.json)
+-
+-Claim: predicts the sum of per-op times at unmeasured batch sizes on the same
+-setup. Whole-block time is measured, not predicted. GPU path untested here.
++"""deep.py: predict the run time of one feed-forward block at unmeasured batch sizes.
++
++  python3 deep.py selftest    structure and pass/fail logic; no performance claim
++  python3 deep.py validate    the claim run; writes report.json, exit code 0 or 1
++
++The claim is about WHOLE-BLOCK time. It is calibrated at batches 1, 8, 16, 32 and 48 and
++judged at 12, 24 and 40 (and at 8 again, as a repeat) in fresh processes. It passes
++only if every one of those errors is within 10%. Per-operation times are
++reported as a diagnostic and are not used for prediction: an operation repeated
++on its own does not run as it does inside the block.
++
++Two simple predictors are reported beside it, so the result can be judged:
++time proportional to batch size (what a FLOP count gives), and the time of the
++nearest calibrated batch.
++
++Env: H, I (default 2048, 7168), DTYPE, SHARED=1, REPORT_FILE.
+ """
+ import os
+ import sys
+@@ -33,19 +24,22 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+ import json
+ import math
+ import platform
++import random as pyrandom
+ import subprocess
+ import time
+ 
+ import numpy as np
+ import torch
+ 
+-CALIB_VERSION = 3
+-CALIB_FILE = os.environ.get("CALIB_FILE", "torch_calib.json")
++CALIB_VERSION = 4
+ REPORT_FILE = os.environ.get("REPORT_FILE", "report.json")
+ DEFAULT_H, DEFAULT_I = 2048, 7168
+-CAL_BATCHES = [1, 8, 48]
+-REPEAT_BATCHES = [8, 12, 24]
++CAL_BATCHES = [1, 8, 16, 32, 48]
++REPEAT_BATCHES = [8, 12, 24, 40]
+ HOLDOUT_LIMIT = 0.10
++ROUNDS = 5          # timing rounds per process; batch order is shuffled in each
++CAL_PROCESSES = 3
++CHECK_PROCESSES = 3
+ ALLOWED_DTYPES = ("float32", "float16", "bfloat16")
+ 
+ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+@@ -173,297 +167,47 @@ def timed(x, w):
+     return out.a, times
+ 
+ 
+-def parse_args(argv):
+-    if not argv:
+-        sys.exit("usage: deep.py selftest | validate | calibrate b... | check [--json] b...")
+-    mode = argv[0]
+-    if mode not in ("selftest", "validate", "calibrate", "check"):
+-        sys.exit(f"unknown mode: {mode}")
+-    as_json = "--json" in argv
+-    raw = [a for a in argv[1:] if a != "--json"]
+-    if any(a.startswith("--") for a in raw):
+-        sys.exit(f"unknown option(s): {[a for a in raw if a.startswith('--')]}")
+-    try:
+-        nums = [int(a) for a in raw]
+-    except ValueError:
+-        sys.exit("batch sizes must be integers")
+-    if mode in ("selftest", "validate"):
+-        if nums:
+-            sys.exit(f"{mode} takes no batch arguments")
+-    else:
+-        if not nums:
+-            sys.exit("no batch sizes given")
+-        if any(b <= 0 for b in nums):
+-            sys.exit("batch sizes must be positive integers")
+-        if len(set(nums)) != len(nums):
+-            sys.exit("duplicate batch sizes")
+-    return mode, nums, as_json
+-
+-
+-def _valid_timing(v):
+-    return (
+-        isinstance(v, (int, float))
+-        and not isinstance(v, bool)
+-        and math.isfinite(v)
+-        and v > 0
+-    )
+-
+-
+-def load_calibration(path, expected_setup=None):
+-    if not os.path.exists(path):
+-        raise FileNotFoundError(f"no calibration yet: run `calibrate` first ({path})")
+-    with open(path, encoding="utf-8") as f:
+-        doc = json.load(f)
+-    if not isinstance(doc, dict):
+-        raise ValueError("calibration file root must be a JSON object")
+-    if doc.get("calib_version") != CALIB_VERSION:
+-        raise ValueError(
+-            f"old calibration format (version {doc.get('calib_version')!r}): "
+-            "delete calibration and run `calibrate` again"
+-        )
+-    if expected_setup is not None and doc.get("setup") != expected_setup:
+-        raise ValueError(
+-            "calibration setup mismatch:\n"
+-            f"  saved: {doc.get('setup')}\n"
+-            f"  now:   {expected_setup}"
+-        )
+-    ops = doc.get("ops")
+-    whole = doc.get("whole")
+-    batches = doc.get("calibration_batches")
+-    if not isinstance(ops, dict) or not isinstance(whole, dict) or not ops:
+-        raise ValueError("calibration file missing ops/whole data")
+-    if not isinstance(batches, list):
+-        raise ValueError("calibration file missing calibration_batches list")
+-    try:
+-        batch_set = {int(b) for b in batches}
+-        ops_keys = {int(k) for k in ops}
+-        whole_keys = {int(k) for k in whole}
+-    except (TypeError, ValueError):
+-        raise ValueError("calibration file has non-integer batch keys")
+-    if batch_set != ops_keys or batch_set != whole_keys:
+-        raise ValueError("calibration batch keys are inconsistent")
+-
+-    parsed_ops, parsed_whole = {}, {}
+-    first_op_keys = None
+-    for k, v in ops.items():
+-        b = int(k)
+-        if not isinstance(v, dict) or not v:
+-            raise ValueError(f"calibration ops[{b}] must be a non-empty dict")
+-        op_keys = set()
+-        for opk, t in v.items():
+-            if not isinstance(opk, str):
+-                raise ValueError(f"calibration ops[{b}] has non-string op key")
+-            if not _valid_timing(t):
+-                raise ValueError(
+-                    f"calibration ops[{b}][{opk}] is not a finite positive timing"
+-                )
+-            op_keys.add(opk)
+-        if first_op_keys is None:
+-            first_op_keys = op_keys
+-        elif op_keys != first_op_keys:
+-            raise ValueError("calibration operation keys differ across batches")
+-        parsed_ops[b] = dict(v)
+-    for k, v in whole.items():
+-        b = int(k)
+-        if not _valid_timing(v):
+-            raise ValueError(f"calibration whole[{b}] is not a finite positive timing")
+-        parsed_whole[b] = float(v)
+-    if set(parsed_ops) != set(parsed_whole):
+-        raise ValueError("calibration ops and whole batch sets differ")
+-    return parsed_ops, parsed_whole
+-
+-
+-def _run_child(args, env):
+-    cp = subprocess.run(
+-        [sys.executable, __file__, *args],
+-        env=env,
+-        text=True,
+-        capture_output=True,
+-    )
+-    if cp.returncode != 0:
+-        sys.stderr.write(cp.stderr)
+-        sys.exit(f"child failed: {' '.join(args)}")
+-    return cp.stdout
+-
+-
+-def _flow(calib_path, report_path, env, label, print_children=True):
+-    """Orchestrate calibrate -> validate calib -> three fresh checks -> report."""
+-    env = dict(env)
+-    env["CALIB_FILE"] = calib_path
+-    env["REPORT_FILE"] = report_path
+-
+-    for p in (calib_path, report_path, report_path + ".tmp"):
+-        if os.path.exists(p):
+-            os.remove(p)
+-
+-    print(f"== {label}: calibrate {' '.join(map(str, CAL_BATCHES))} ==")
+-    out = _run_child(["calibrate", *map(str, CAL_BATCHES)], env)
+-    if print_children:
+-        print(out.strip())
+-
+-    try:
+-        saved_ops, saved_whole = load_calibration(calib_path)
+-        if set(saved_ops) != set(CAL_BATCHES) or set(saved_whole) != set(CAL_BATCHES):
+-            raise ValueError(
+-                f"calibration batches {sorted(saved_ops)} do not match requested {CAL_BATCHES}"
+-            )
+-    except (OSError, ValueError, json.JSONDecodeError) as e:
+-        sys.exit(f"calibration validation failed: {e}")
+-
+-    checks = []
+-    for i in range(1, 4):
+-        out = _run_child(["check", "--json", *map(str, REPEAT_BATCHES)], env)
+-        lines = [ln for ln in out.splitlines() if ln.strip()]
+-        if not lines:
+-            sys.exit(f"check {i} produced no output")
+-        try:
+-            data = json.loads(lines[-1])
+-        except json.JSONDecodeError:
+-            sys.exit(f"check {i} did not emit valid JSON")
+-        checks.append(data)
+-        print(f"== {label}: check {i} ==")
+-        for e in data["batches"]:
+-            wd = f"{e['whole_drift']:+.0%}" if e.get("whole_drift") is not None else "n/a"
+-            print(
+-                f"  batch {e['batch']:3}: sum err {e['sum_error']:+.0%}"
+-                f"  whole {e['whole_ms']:7.2f} ms"
+-                f" (spread {e.get('whole_spread', 0.0):.0%})"
+-                f"  whole drift {wd}  ({e['how']})"
+-            )
+-
+-    holdout_sum, repeat_sum, whole_drifts = [], [], []
+-    for data in checks:
+-        for e in data["batches"]:
+-            if e["how"] == "interpolated":
+-                holdout_sum.append(abs(e["sum_error"]))
+-            else:
+-                repeat_sum.append(abs(e["sum_error"]))
+-            if e.get("whole_drift") is not None:
+-                whole_drifts.append(abs(e["whole_drift"]))
+-
+-    max_holdout = max(holdout_sum, default=0.0)
+-    max_repeat = max(repeat_sum, default=0.0)
+-    max_whole_drift = max(whole_drifts, default=0.0)
+-    passed = max_holdout <= HOLDOUT_LIMIT and max_repeat <= HOLDOUT_LIMIT
+-
+-    report = {
+-        "calib_version": CALIB_VERSION,
+-        "label": label,
+-        "setup": checks[0]["setup"],
+-        "calibration_batches": CAL_BATCHES,
+-        "checked_batches": REPEAT_BATCHES,
+-        "checks": checks,
+-        "summary": {
+-            "max_abs_holdout_sum_error": max_holdout,
+-            "max_abs_repeat_sum_error": max_repeat,
+-            "max_abs_whole_drift_calibrated": max_whole_drift,
+-            "timing_stability": "ok" if max_whole_drift <= HOLDOUT_LIMIT else "unstable",
+-            "op_sum_claim_passed": passed,
+-            "whole_block_prediction": "not claimed; measured only",
+-        },
++def predictors(cal, b):
++    """Predictions for batch b from calibrated whole-block times {batch: s}."""
++    ns = sorted(cal)
++    if not ns[0] <= b <= ns[-1]:
++        raise ValueError(f"batch {b} is outside calibrated range {ns[0]}..{ns[-1]}")
++    nearest = min(ns, key=lambda n: (abs(n - b), n))
++    return {
++        "interpolated": float(np.interp(b, ns, [cal[n] for n in ns])),
++        "proportional": cal[ns[-1]] * b / ns[-1],
++        "nearest": cal[nearest],
+     }
+ 
+-    tmp = report_path + ".tmp"
+-    try:
+-        with open(tmp, "w", encoding="utf-8") as f:
+-            json.dump(report, f, indent=2, sort_keys=True)
+-        os.replace(tmp, report_path)
+-    except Exception:
+-        if os.path.exists(tmp):
+-            os.remove(tmp)
+-        raise
+-
+-    print(
+-        f"max holdout op-sum error {max_holdout:.1%}; "
+-        f"max calibrated op-sum drift {max_repeat:.1%}; "
+-        f"max whole-block drift {max_whole_drift:.1%}"
+-    )
+-    if passed:
+-        print(
+-            f"OP-SUM CLAIM PASS: within {max_holdout:.0%} at unmeasured batches "
+-            f"{[b for b in REPEAT_BATCHES if b not in CAL_BATCHES]} "
+-            "across three fresh processes."
+-        )
+-    else:
+-        print("OP-SUM CLAIM FAIL: do not claim prediction accuracy on this setup.")
+-    print("Whole-block prediction not claimed; whole-block time is a direct measurement.")
+-    print(f"Wrote {report_path}")
+-    return report
+-
+-
+-def run_selftest():
+-    # 1. in-process smoke: pure shape counting, no tensors
+-    counts = count(1, 64, 128, 4)
+-    expected = [
+-        "0:norm", "1:matmul", "2:silu", "3:matmul",
+-        "4:mul", "5:matmul", "6:add",
+-    ]
+-    if list(counts.keys()) != expected:
+-        sys.exit(f"smoke: keys {list(counts.keys())} != {expected}")
+-    total_flops = sum(v["flops"] for v in counts.values())
+-    if total_flops != 50112:
+-        sys.exit(f"smoke: total flops {total_flops} != 50112")
+-    print(f"smoke ok: {len(counts)} ops, total flops {total_flops}")
+-
+-    # 2. small-size calibrate/3-check flow: verify machinery and report structure.
+-    # Timing accuracy is NOT asserted here; small sizes are noisy. That is `validate`'s job.
+-    env = os.environ.copy()
+-    env["H"] = "512"
+-    env["I"] = "1024"
+-    report = _flow(
+-        "selftest_calib.json", "selftest_report.json", env, "selftest",
+-        print_children=False,
+-    )
+-
+-    checks = report.get("checks", [])
+-    if len(checks) != 3:
+-        sys.exit(f"selftest: expected 3 check results, got {len(checks)}")
+-
+-    seen = set()
+-    for c in checks:
+-        for e in c.get("batches", []):
+-            seen.add(e["batch"])
+-            if e.get("sum_error") is None:
+-                sys.exit(f"selftest: missing sum_error for batch {e['batch']}")
+-            if e.get("whole_ms", 0) <= 0:
+-                sys.exit(f"selftest: missing whole_ms for batch {e['batch']}")
+-            if e.get("how") not in ("calibrated size", "interpolated"):
+-                sys.exit(f"selftest: bad label {e.get('how')!r} for batch {e['batch']}")
+-
+-    if seen != set(REPEAT_BATCHES):
+-        sys.exit(f"selftest: unexpected batch set {seen}")
+-    if report.get("calibration_batches") != CAL_BATCHES:
+-        sys.exit(f"selftest: unexpected calibration batches {report.get('calibration_batches')}")
+-    if report["summary"].get("whole_block_prediction") != "not claimed; measured only":
+-        sys.exit("selftest: whole-block prediction label changed")
+-
+-    print("selftest ok (structure verified; timing claim is tested by `validate` at full size)")
+-
+-
+-def run_validate():
+-    report = _flow(CALIB_FILE, REPORT_FILE, os.environ.copy(), "validate")
+-    sys.exit(0 if report["summary"]["op_sum_claim_passed"] else 1)
+ 
++def evaluate(calibrations, checks):
++    """Apply the pass rule. Both arguments are lists of {batch: seconds}."""
++    cal = {b: float(np.median([c[b] for c in calibrations])) for b in calibrations[0]}
++    rows = []
++    for number, measured in enumerate(checks, 1):
++        for b, t in measured.items():
++            errors = {k: p / t - 1 for k, p in predictors(cal, b).items()}
++            rows.append({"check": number, "batch": b, "measured_ms": t * 1e3,
++                         "held_out": b not in cal, "error": errors})
++    worst = {k: max(abs(r["error"][k]) for r in rows) for k in rows[0]["error"]}
++    return {
++        "calibrated_ms": {str(b): t * 1e3 for b, t in cal.items()},
++        "rows": rows,
++        "worst_abs_error": worst,
++        "limit": HOLDOUT_LIMIT,
++        "passed": worst["interpolated"] <= HOLDOUT_LIMIT,
++    }
+ 
+-if __name__ == "__main__":
+-    mode, batches, as_json = parse_args(sys.argv[1:])
+-    if mode == "selftest":
+-        run_selftest()
+-        sys.exit(0)
+-    if mode == "validate":
+-        run_validate()
+ 
++def make_block():
+     H = int(os.environ.get("H", DEFAULT_H))
+     I = int(os.environ.get("I", DEFAULT_I))
+     if H <= 0 or I <= 0:
+         sys.exit("H and I must be positive integers")
+-
+-    dtype_name = os.environ.get("DTYPE", "float32")
+-    if dtype_name not in ALLOWED_DTYPES:
+-        sys.exit(f"DTYPE must be one of {ALLOWED_DTYPES}, got {dtype_name}")
+-    dtype = getattr(torch, dtype_name)
+-    itemsize = torch.tensor([], dtype=dtype).element_size()
+-
++    name = os.environ.get("DTYPE", "float32")
++    if name not in ALLOWED_DTYPES:
++        sys.exit(f"DTYPE must be one of {ALLOWED_DTYPES}, got {name}")
++    dtype = getattr(torch, name)
+     torch.manual_seed(0)
+     torch.set_num_threads(1)
+ 
+@@ -475,143 +219,118 @@ if __name__ == "__main__":
+         buf = random(H, I) * 0.001
+         w = {"gate": buf, "up": buf, "down": buf.T}
+     else:
+-        w = {
+-            "gate": random(H, I) * 0.001,
+-            "up": random(H, I) * 0.001,
+-            "down": random(I, H) * 0.001,
+-        }
+-
+-    device_name = torch.cuda.get_device_name(0) if DEVICE == "cuda" else "CPU"
+-    setup = (
+-        f"device={device_name} cpu={cpu_model()} "
+-        f"platform={platform.system()} {platform.machine()} "
+-        f"torch={torch.__version__} numpy={np.__version__} "
+-        f"threads=1 H={H} I={I} dtype={dtype_name} shared={shared}"
+-    )
+-
+-    saved_ops, saved_whole, ns = {}, {}, []
+-    if mode == "check":
+-        try:
+-            saved_ops, saved_whole = load_calibration(CALIB_FILE, expected_setup=setup)
+-        except (OSError, ValueError, json.JSONDecodeError) as e:
+-            sys.exit(str(e))
+-        ns = sorted(saved_ops)
+-
+-    results = []
+-    if not as_json:
+-        print(device_name, f"H={H} I={I} {dtype_name}", f"torch={torch.__version__}")
+-
+-    for b in batches:
+-        x = random(b, H)
+-        passes = [timed(x, w) for _ in range(3)]
+-        out = passes[0][0]
+-        keys = list(passes[0][1].keys())
+-        times = {k: sorted(p[1][k] for p in passes)[1] for k in keys}
+-        sums = [sum(p[1].values()) for p in passes]
+-
+-        counts = count(b, H, I, itemsize)
+-        if set(counts) != set(keys):
+-            sys.exit("operation key mismatch between count and timed paths")
+-        total = sum(times.values())
+-        total_flops = sum(counts[k]["flops"] for k in keys)
+-        total_bytes = sum(counts[k]["bytes"] for k in keys)
+-
+-        whole_stats = measure_stats(lambda: ffn(x, w))
+-        whole = whole_stats["median"]
+-
+-        tol = 1e-5 if dtype == torch.float32 else 1e-2
+-        if not torch.allclose(out, ffn(x, w), rtol=tol, atol=tol):
+-            sys.exit(f"batch {b}: timed output != plain output")
+-
+-        per_op = []
+-        for k in keys:
+-            t = times[k]
+-            fl = counts[k]["flops"]
+-            by = counts[k]["bytes"]
+-            per_op.append({
+-                "key": k,
+-                "ms": t * 1e3,
+-                "flops": fl,
+-                "bytes": by,
+-                "gflops": fl / t / 1e9 if t > 0 else None,
+-                "gbps": by / t / 1e9 if t > 0 else None,
+-                "intensity": fl / by if by else None,
+-            })
+-
+-        entry = {
+-            "batch": b,
+-            "how": "calibrated size" if b in saved_ops else "interpolated",
+-            "sum_ms": total * 1e3,
+-            "whole_ms": whole * 1e3,
+-            "whole_min_ms": whole_stats["min"] * 1e3,
+-            "whole_max_ms": whole_stats["max"] * 1e3,
+-            "whole_spread": (
+-                (whole_stats["max"] - whole_stats["min"]) / whole
+-                if whole > 0 else 0.0
+-            ),
+-            "whole_n": whole_stats["n"],
+-            "total_flops": total_flops,
+-            "total_logical_bytes": total_bytes,
+-            "achieved_gflops": total_flops / total / 1e9 if total > 0 else None,
+-            "achieved_gbps": total_bytes / total / 1e9 if total > 0 else None,
+-            "spread": (max(sums) - min(sums)) / total if total > 0 else 0.0,
+-            "per_op": per_op,
+-            "sum_error": None,
+-            "whole_drift": None,
+-        }
+-
+-        if mode == "calibrate":
+-            saved_ops[b] = times
+-            saved_whole[b] = whole
+-            if not as_json:
+-                print(
+-                    f"batch {b:3}: sum of ops {total*1e3:8.2f} ms  "
+-                    f"whole block {whole*1e3:8.2f} ms "
+-                    f"(spread {entry['whole_spread']:4.0%})  "
+-                    f"op spread {entry['spread']:4.0%}"
+-                )
+-        else:
+-            if not ns[0] <= b <= ns[-1]:
+-                sys.exit(f"batch {b} is outside calibrated range {ns[0]}..{ns[-1]}")
+-            for n in ns:
+-                if set(keys) != set(saved_ops[n]):
+-                    sys.exit("calibration operation keys differ from current block keys")
+-            pred_sum = sum(
+-                float(np.interp(b, ns, [saved_ops[n][k] for n in ns])) for k in keys
+-            )
+-            entry["sum_pred_ms"] = pred_sum * 1e3
+-            entry["sum_error"] = pred_sum / total - 1
+-            if b in saved_whole:
+-                entry["whole_drift"] = whole / saved_whole[b] - 1
+-            if not as_json:
+-                wd = f"{entry['whole_drift']:+.0%}" if entry["whole_drift"] is not None else "n/a"
+-                print(
+-                    f"batch {b:3}: sum of ops {total*1e3:8.2f} ms  "
+-                    f"whole block {whole*1e3:8.2f} ms "
+-                    f"(spread {entry['whole_spread']:4.0%})  "
+-                    f"sum err {entry['sum_error']:+.0%}  "
+-                    f"whole drift {wd}  ({entry['how']})"
+-                )
+-        results.append(entry)
+-
+-    if mode == "calibrate":
+-        doc = {
+-            "calib_version": CALIB_VERSION,
+-            "setup": setup,
+-            "calibration_batches": sorted(saved_ops),
+-            "ops": {str(k): v for k, v in saved_ops.items()},
+-            "whole": {str(k): v for k, v in saved_whole.items()},
+-        }
+-        tmp = CALIB_FILE + ".tmp"
+-        with open(tmp, "w", encoding="utf-8") as f:
+-            json.dump(doc, f, indent=2, sort_keys=True)
+-        os.replace(tmp, CALIB_FILE)
+-        if not as_json:
+-            print(f"Wrote {CALIB_FILE}")
+-    elif as_json:
+-        print(json.dumps({
+-            "mode": "check",
+-            "calib_version": CALIB_VERSION,
+-            "setup": setup,
+-            "batches": results,
+-        }, sort_keys=True))
+\ No newline at end of file
++        w = {k: random(*s) * 0.001 for k, s in
++             (("gate", (H, I)), ("up", (H, I)), ("down", (I, H)))}
++    device = torch.cuda.get_device_name(0) if DEVICE == "cuda" else "CPU"
++    setup = (f"device={device} cpu={cpu_model()} platform={platform.system()} "
++             f"{platform.machine()} torch={torch.__version__} threads=1 "
++             f"H={H} I={I} dtype={name} shared={shared}")
++    return w, lambda b: random(b, H), setup
++
++
++def child(batches, diagnose):
++    """One fresh process: time the whole block at each batch size."""
++    w, make_input, setup = make_block()
++    inputs = {b: make_input(b) for b in batches}
++    samples = {b: [] for b in batches}
++    order = list(batches)
++    for _ in range(ROUNDS):
++        pyrandom.shuffle(order)     # so that drift affects all batch sizes alike
++        for b in order:
++            samples[b].append(measure(lambda: ffn(inputs[b], w), seconds=0.1, least=5))
++    out = {"setup": setup, "whole": {b: float(np.median(v)) for b, v in samples.items()}}
++    if diagnose:
++        out["op_share"] = {}
++        for b in batches:
++            result, times = timed(inputs[b], w)
++            if not torch.allclose(result, ffn(inputs[b], w), rtol=1e-2, atol=1e-2):
++                sys.exit(f"batch {b}: timed output != plain output")
++            out["op_share"][b] = sum(times.values()) / out["whole"][b]
++    print(json.dumps(out))
++
++
++def run_child(batches, diagnose=False):
++    args = [sys.executable, __file__, "child", *map(str, batches)]
++    cp = subprocess.run(args + (["--diagnose"] if diagnose else []),
++                        text=True, capture_output=True)
++    if cp.returncode != 0:
++        sys.stderr.write(cp.stderr)
++        sys.exit("child process failed")
++    data = json.loads(cp.stdout.splitlines()[-1])
++    for key in ("whole", "op_share"):
++        if key in data:
++            data[key] = {int(b): v for b, v in data[key].items()}
++    if not all(math.isfinite(t) and t > 0 for t in data["whole"].values()):
++        sys.exit("child reported an invalid timing")
++    return data
++
++
++def flow(report_path):
++    cals = [run_child(CAL_BATCHES) for _ in range(CAL_PROCESSES)]
++    checks = [run_child(REPEAT_BATCHES, diagnose=True) for _ in range(CHECK_PROCESSES)]
++    if len({d["setup"] for d in cals + checks}) != 1:
++        sys.exit("setup changed between processes")
++    report = evaluate([d["whole"] for d in cals], [d["whole"] for d in checks])
++    shares = [v for d in checks for v in d["op_share"].values()]
++    report.update(calib_version=CALIB_VERSION, setup=cals[0]["setup"],
++                  calibration_runs_ms=[{str(b): t * 1e3 for b, t in d["whole"].items()}
++                                       for d in cals],
++                  op_sum_over_whole={"min": min(shares), "max": max(shares)})
++    tmp = report_path + ".tmp"
++    with open(tmp, "w", encoding="utf-8") as f:
++        json.dump(report, f, indent=2, sort_keys=True)
++    os.replace(tmp, report_path)
++
++    print(report["setup"])
++    for r in report["rows"]:
++        e = r["error"]
++        print(f"  check {r['check']} batch {r['batch']:3}: {r['measured_ms']:7.2f} ms  "
++              f"interpolated {e['interpolated']:+.0%}  proportional {e['proportional']:+.0%}  "
++              f"nearest {e['nearest']:+.0%}  ({'held out' if r['held_out'] else 'repeat'})")
++    w = report["worst_abs_error"]
++    print(f"worst error: interpolated {w['interpolated']:.1%}, proportional "
++          f"{w['proportional']:.1%}, nearest {w['nearest']:.1%}")
++    print(f"diagnostic: sum of isolated ops / whole block = {min(shares):.2f} to {max(shares):.2f}")
++    print(f"WHOLE-BLOCK CLAIM {'PASS' if report['passed'] else 'FAIL'} "
++          f"(limit {HOLDOUT_LIMIT:.0%}); wrote {report_path}")
++    return report
++
++
++def selftest():
++    counts = count(1, 64, 128, 4)
++    assert [k.split(":")[1] for k in counts] == [
++        "norm", "matmul", "silu", "matmul", "mul", "matmul", "add"], "operation order"
++    assert sum(v["flops"] for v in counts.values()) == 50112, "flop total"
++
++    # The pass rule must accept good timings and reject bad ones.
++    line = lambda b: 0.010 + 0.001 * b
++    cals = [{b: line(b) for b in CAL_BATCHES}]
++    good = {b: line(b) for b in REPEAT_BATCHES}
++    assert evaluate(cals, [good])["passed"], "exact timings must pass"
++    for b in REPEAT_BATCHES:
++        for factor in (0.85, 1.15):
++            bad = {**good, b: good[b] * factor}
++            assert not evaluate(cals, [good, bad])["passed"], "15% error must fail"
++
++    # End to end at a small size. No accuracy is asserted here.
++    old = {k: os.environ.get(k) for k in ("H", "I")}
++    os.environ.update(H="256", I="512")
++    try:
++        report = flow("selftest_report.json")
++        assert len(report["rows"]) == CHECK_PROCESSES * len(REPEAT_BATCHES)
++    finally:
++        for k, v in old.items():
++            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
++    print("selftest ok (structure and pass rule; no performance claim)")
++
++
++if __name__ == "__main__":
++    mode, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]
++    if mode == "selftest" and not rest:
++        selftest()
++    elif mode == "validate" and not rest:
++        sys.exit(0 if flow(REPORT_FILE)["passed"] else 1)
++    elif mode == "child" and rest:
++        child([int(a) for a in rest if a != "--diagnose"], "--diagnose" in rest)
++    else:
++        sys.exit("usage: deep.py selftest | validate")
+-- 
+2.43.0
+
