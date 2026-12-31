@@ -1,0 +1,331 @@
+No more review. Here is the runnable bundle. Two files, one command, one result file. It tests both claims in the same run (op-sum and whole-block) with the reference drift guard, so there are no two competing paths.
+
+### `oneblock.py`
+
+```python
+#!/usr/bin/env python3
+"""oneblock.py — one empirical run: calibrate at CAL batches, then 3 fresh checks.
+
+Claims tested (limit 10%, pre-registered):
+  op-sum interpolation       max |err| at batches 12, 24, 40
+  whole-block interpolation  max |err| at batches 12, 24, 40
+Batch 8 is the calibrated repeatability check (drift, not a claim).
+
+Reference guard: fixed 512x512 float32 matmul timed at start and end of every
+process. If max/min across the run differs by > 5%, the run is INVALID.
+
+usage:
+  python3 oneblock.py run                                  # parent -> stdout
+  python3 oneblock.py calibrate evidence/calib.json       # child
+  python3 oneblock.py check evidence/calib.json evidence/checkN.json  # child
+
+Env: H (2048), I (7168), DTYPE (float32)
+"""
+import os, sys, json, math, platform, subprocess, time
+
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ[_v] = "1"
+
+import numpy as np
+import torch
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DTYPE_NAME = os.environ.get("DTYPE", "float32")
+DTYPE = getattr(torch, DTYPE_NAME)
+H = int(os.environ.get("H", 2048))
+I = int(os.environ.get("I", 7168))
+ITEMSIZE = torch.tensor([], dtype=DTYPE).element_size()
+
+CAL = [1, 8, 16, 32, 48]
+CHK = [8, 12, 24, 40]
+UNMEASURED = [12, 24, 40]
+LIMIT = 0.10
+REF_SIZE = 512
+REF_TOL = 0.05
+
+
+def sync():
+    if DEVICE == "cuda":
+        torch.cuda.synchronize()
+
+
+def cpu_name():
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.lower().startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+def setup_string():
+    dev = torch.cuda.get_device_name(0) if DEVICE == "cuda" else "CPU"
+    return (f"device={dev} cpu={cpu_name()} torch={torch.__version__} "
+            f"numpy={np.__version__} threads=1 H={H} I={I} dtype={DTYPE_NAME}")
+
+
+def ref_bench():
+    a = torch.rand(REF_SIZE, REF_SIZE, dtype=torch.float32, device=DEVICE)
+    f = lambda: a @ a
+    f(); f(); sync()
+    t = []
+    for _ in range(9):
+        s = time.perf_counter(); f(); sync(); t.append(time.perf_counter() - s)
+    t.sort()
+    return t[len(t) // 2]
+
+
+def measure_stats(f, seconds=0.3, least=7):
+    f(); f(); sync()
+    t, spent = [], 0.0
+    while len(t) < least or (spent < seconds and len(t) < 1000):
+        s = time.perf_counter(); f(); sync()
+        dt = time.perf_counter() - s
+        t.append(dt); spent += dt
+    t.sort()
+    return {"median": t[len(t) // 2], "min": t[0], "max": t[-1], "n": len(t)}
+
+
+def measure(f):
+    return measure_stats(f)["median"]
+
+
+class Value:
+    def same(self, o):
+        if tuple(self.shape) != tuple(o.shape):
+            raise ValueError(f"shape mismatch: {self.shape} vs {o.shape}")
+
+    def __matmul__(self, o):
+        if self.shape[1] != o.shape[0]:
+            raise ValueError(f"shape mismatch: {self.shape} @ {o.shape}")
+        out = (self.shape[0], o.shape[1])
+        return self.op("matmul", torch.matmul, out, 2 * o.shape[0], self, o)
+
+    def __mul__(self, o):
+        self.same(o); return self.op("mul", torch.mul, self.shape, 1, self, o)
+
+    def __add__(self, o):
+        self.same(o); return self.op("add", torch.add, self.shape, 1, self, o)
+
+
+class Count(Value):
+    def __init__(self, shape, log): self.shape, self.log = shape, log
+
+    def op(self, name, f, out, per_output, *args):
+        operands = list(args) if args else [self]
+        in_b = sum(math.prod(v.shape) for v in operands) * ITEMSIZE
+        out_b = math.prod(out) * ITEMSIZE
+        fl = per_output * math.prod(out)
+        self.log.append((f"{len(self.log)}:{name}", fl, in_b + out_b))
+        return Count(out, self.log)
+
+
+class Timed(Value):
+    def __init__(self, a, times): self.a, self.shape, self.times = a, a.shape, times
+
+    def op(self, name, f, out, per_output, *args):
+        arrays = [v.a for v in (args or (self,))]
+        res = f(*arrays)
+        self.times[f"{len(self.times)}:{name}"] = measure(lambda: f(*arrays))
+        return Timed(res, self.times)
+
+
+def ffn(x, w):
+    n = norm(x)
+    return x + (silu(n @ w["gate"]) * (n @ w["up"])) @ w["down"]
+
+
+def norm(a):
+    if isinstance(a, Value):
+        return a.op("norm", norm, a.shape, 4)
+    return a / torch.sqrt((a * a).mean(-1, keepdim=True) + 1e-5)
+
+
+def silu(a):
+    if isinstance(a, Value):
+        return a.op("silu", silu, a.shape, 4)
+    return a * torch.sigmoid(a)
+
+
+def count_ops(batch):
+    log = []
+    w = {k: Count(s, log) for k, s in (("gate", (H, I)), ("up", (H, I)), ("down", (I, H)))}
+    ffn(Count((batch, H), log), w)
+    return log  # [(key, flops, bytes), ...]
+
+
+def timed(x, w):
+    times = {}
+    out = ffn(Timed(x, times), {k: Timed(v, times) for k, v in w.items()})
+    return out.a, times
+
+
+def make_weights():
+    torch.manual_seed(0)
+    r = lambda *s: torch.rand(*s, dtype=DTYPE, device=DEVICE) * 0.001
+    return {"gate": r(H, I), "up": r(H, I), "down": r(I, H)}
+
+
+def three_pass_times(x, w):
+    passes = [timed(x, w) for _ in range(3)]
+    keys = list(passes[0][1].keys())
+    times = {k: sorted(p[1][k] for p in passes)[1] for k in keys}
+    return passes[0][0], times
+
+
+# ---------------- child: calibrate ----------------
+def child_calibrate(out_path):
+    torch.set_num_threads(1)
+    ref_start = ref_bench()
+    w = make_weights()
+    doc = {"setup": setup_string(), "ref_start": ref_start, "ops": {}, "whole": {}}
+    for b in CAL:
+        x = torch.rand(b, H, dtype=DTYPE, device=DEVICE)
+        out, times = three_pass_times(x, w)
+        if not torch.allclose(out, ffn(x, w), rtol=1e-5 if DTYPE == torch.float32 else 1e-2):
+            sys.exit(f"calibrate batch {b}: timed output != plain output")
+        whole = measure(lambda: ffn(x, w))
+        doc["ops"][str(b)] = times
+        doc["whole"][str(b)] = whole
+        print(f"calibrate batch {b:3}: op-sum {sum(times.values())*1e3:8.2f} ms  "
+              f"whole {whole*1e3:8.2f} ms")
+    doc["ref_end"] = ref_bench()
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    json.dump(doc, open(out_path, "w"), indent=2, sort_keys=True)
+    print(f"wrote {out_path}  ref start {ref_start*1e3:.3f} ms  end {doc['ref_end']*1e3:.3f} ms")
+
+
+# ---------------- child: check ----------------
+def child_check(calib_path, out_path):
+    torch.set_num_threads(1)
+    calib = json.load(open(calib_path))
+    if calib["setup"] != setup_string():
+        sys.exit("setup mismatch:\n  saved: %s\n  now:   %s" % (calib["setup"], setup_string()))
+    ref_start = ref_bench()
+    w = make_weights()
+    ns = CAL
+    batches = []
+    for b in CHK:
+        x = torch.rand(b, H, dtype=DTYPE, device=DEVICE)
+        out, times = three_pass_times(x, w)
+        if not torch.allclose(out, ffn(x, w), rtol=1e-5 if DTYPE == torch.float32 else 1e-2):
+            sys.exit(f"check batch {b}: timed output != plain output")
+        whole_stats = measure_stats(lambda: ffn(x, w))
+        whole = whole_stats["median"]
+        for n in ns:
+            if set(calib["ops"][str(n)].keys()) != set(times.keys()):
+                sys.exit(f"op keys differ between calibration batch {n} and check batch {b}")
+        total = sum(times.values())
+        pred_sum = sum(float(np.interp(b, ns, [calib["ops"][str(n)][k] for n in ns]))
+                       for k in times)
+        pred_whole = float(np.interp(b, ns, [calib["whole"][str(n)] for n in ns]))
+        rec = {
+            "batch": b,
+            "calibrated": b in CAL,
+            "sum_ms": total * 1e3,
+            "whole_ms": whole * 1e3,
+            "whole_spread": (whole_stats["max"] - whole_stats["min"]) / whole,
+            "sum_err": pred_sum / total - 1,
+            "whole_err": pred_whole / whole - 1,
+        }
+        batches.append(rec)
+        print(f"check batch {b:3}: sum {total*1e3:8.2f} ms err {rec['sum_err']:+.1%}  "
+              f"whole {whole*1e3:8.2f} ms err {rec['whole_err']:+.1%}  "
+              f"spread {rec['whole_spread']:.0%}")
+    doc = {"setup": setup_string(), "ref_start": ref_start, "ref_end": ref_bench(), "batches": batches}
+    json.dump(doc, open(out_path, "w"), indent=2, sort_keys=True)
+
+
+# ---------------- parent ----------------
+def run_all():
+    ev = "evidence"
+    os.makedirs(ev, exist_ok=True)
+    print("setup:", setup_string())
+
+    cp = subprocess.run([sys.executable, __file__, "calibrate", f"{ev}/calib.json"],
+                        capture_output=True, text=True)
+    print(cp.stdout, end="")
+    if cp.returncode != 0:
+        sys.stderr.write(cp.stderr); sys.exit("calibrate failed")
+
+    calib = json.load(open(f"{ev}/calib.json"))
+    refs = [calib["ref_start"], calib["ref_end"]]
+    checks = []
+    for i in range(1, 4):
+        cp = subprocess.run([sys.executable, __file__, "check", f"{ev}/calib.json",
+                             f"{ev}/check{i}.json"], capture_output=True, text=True)
+        print(f"-- check process {i} --")
+        print(cp.stdout, end="")
+        if cp.returncode != 0:
+            sys.stderr.write(cp.stderr); sys.exit(f"check {i} failed")
+        c = json.load(open(f"{ev}/check{i}.json"))
+        refs += [c["ref_start"], c["ref_end"]]
+        checks.append(c)
+
+    spread = (max(refs) - min(refs)) / min(refs)
+    valid = spread <= REF_TOL
+
+    def worst(field, batches):
+        vals = [abs(b[field]) for c in checks for b in c["batches"] if b["batch"] in batches]
+        return max(vals) if vals else 0.0
+
+    op_unm = worst("sum_err", UNMEASURED)
+    whole_unm = worst("whole_err", UNMEASURED)
+    op_rep = worst("sum_err", [8])
+    whole_rep = worst("whole_err", [8])
+
+    print()
+    print("=" * 60)
+    print("RESULT")
+    print("setup:", setup_string())
+    print(f"reference guard: max/min across run = {spread:.1%}  -> {'VALID' if valid else 'INVALID (>%.0f%%)' % (REF_TOL*100)}")
+    print(f"op-sum interpolation   max |err| at {UNMEASURED}: {op_unm:.1%}  "
+          f"-> {'PASS' if valid and op_unm <= LIMIT else 'FAIL' if valid else 'UNDECIDED (invalid)'}")
+    print(f"whole-block interpolation max |err| at {UNMEASURED}: {whole_unm:.1%}  "
+          f"-> {'PASS' if valid and whole_unm <= LIMIT else 'FAIL' if valid else 'UNDECIDED (invalid)'}")
+    print(f"repeat batch 8 drift (calibrated, not a claim): op-sum {op_rep:.1%}  whole {whole_rep:.1%}")
+    print(f"limit {LIMIT:.0%}; batches calibrated {CAL}; checked {CHK}")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "run":
+        run_all()
+    elif len(sys.argv) >= 3 and sys.argv[1] == "calibrate":
+        child_calibrate(sys.argv[2])
+    elif len(sys.argv) >= 4 and sys.argv[1] == "check":
+        child_check(sys.argv[2], sys.argv[3])
+    else:
+        sys.exit(__doc__)
+```
+
+### `run_test.sh`
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+python3 -c "import torch, numpy" 2>/dev/null || pip install -q torch numpy
+export H="${H:-2048}" I="${I:-7168}" DTYPE="${DTYPE:-float32}"
+python3 oneblock.py run 2>&1 | tee result.txt
+```
+
+### Run
+
+Unzip `one-block.zip`, drop those two files in (replacing the old `run_test.sh` if present), then:
+
+```bash
+bash run_test.sh
+```
+
+On Colab: Runtime → CPU first (GPU is untested and would need different expectations). It takes about 2 minutes.
+
+### What `result.txt` will say
+
+- `reference guard: … VALID/INVALID` — if INVALID, the machine was too noisy; rerun on an idle box, do not change the limit.
+- `op-sum interpolation … PASS/FAIL` at 12, 24, 40.
+- `whole-block interpolation … PASS/FAIL` at 12, 24, 40.
+- `repeat batch 8 drift` — diagnostic only.
+
+Paste the whole `result.txt` back. That's the empirical evidence; the README claim gets written from those two PASS/FAIL lines, and nothing else changes.
