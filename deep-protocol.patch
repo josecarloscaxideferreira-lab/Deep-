@@ -1,0 +1,1375 @@
+From 5548d343ab697f07361977825dfa8148ba5c9d5f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 12:24:45 +0000
+Subject: [PATCH] Add verify-claim with a pinned claim, tests, CI and
+ exploratory evidence
+
+- claim.json states the claim; verify-claim re-measures it from scratch
+- Fewer than five valid runs is inconclusive, whatever they showed
+- Attempts record timestamps and process IDs; crashed attempts are kept
+- reference-pilot shows reference spread without block times
+- Keep the sandbox exploratory run, labelled, and list what was lost
+---
+ .github/workflows/check.yml             |  14 ++
+ .gitignore                              |   3 +
+ README.md                               |  49 +++--
+ claim.json                              |  33 ++++
+ deep.py                                 | 251 ++++++++++++++++++++++--
+ exploratory/README.md                   |  24 +++
+ exploratory/sandbox-xeon/attempt_1.json | 155 +++++++++++++++
+ exploratory/sandbox-xeon/attempt_2.json | 155 +++++++++++++++
+ exploratory/sandbox-xeon/attempt_3.json | 155 +++++++++++++++
+ exploratory/sandbox-xeon/attempt_4.json | 155 +++++++++++++++
+ exploratory/sandbox-xeon/verdict.json   |  38 ++++
+ test_claim.py                           | 134 +++++++++++++
+ 12 files changed, 1132 insertions(+), 34 deletions(-)
+ create mode 100644 .github/workflows/check.yml
+ create mode 100644 .gitignore
+ create mode 100644 claim.json
+ create mode 100644 exploratory/README.md
+ create mode 100644 exploratory/sandbox-xeon/attempt_1.json
+ create mode 100644 exploratory/sandbox-xeon/attempt_2.json
+ create mode 100644 exploratory/sandbox-xeon/attempt_3.json
+ create mode 100644 exploratory/sandbox-xeon/attempt_4.json
+ create mode 100644 exploratory/sandbox-xeon/verdict.json
+ create mode 100644 test_claim.py
+
+diff --git a/.github/workflows/check.yml b/.github/workflows/check.yml
+new file mode 100644
+index 0000000..0058a07
+--- /dev/null
++++ b/.github/workflows/check.yml
+@@ -0,0 +1,14 @@
++name: check
++on: [push, pull_request]
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.12"
++      - run: pip install numpy
++      - run: pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu
++      - run: python -m unittest -v test_claim
++      - run: python deep.py selftest
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..000fdf7
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++__pycache__/
++report.json
++selftest_report.json
+diff --git a/README.md b/README.md
+index 47e6f4e..e897501 100644
+--- a/README.md
++++ b/README.md
+@@ -8,24 +8,43 @@ not measured, by interpolating between measured whole-block times.
+ 
+ ## Claim being tested
+ 
+-Calibrated at batches 1, 8, 16, 32 and 48, every prediction at 12, 24 and 40
+-(and at 8, as a repeat) is within 10% across three fresh processes.
++`claim.json` states it: calibrated at batches 1, 8 and 48, every whole-block
++prediction at 12, 24 and 40 is within 10%, in all five valid runs, on the named
++AMD EPYC setup.
++
++    python3 deep.py verify-claim claim.json evidence/
++
++Before the run that counts, `python3 deep.py reference-pilot claim.json` shows
++how much the reference varies on the machine. If the tolerance has to change,
++change it in `claim.json` and commit before running `verify-claim`.
++
++The command re-measures from scratch. Exit code 0 is pass, 1 fail,
++2 inconclusive and 3 refused. A run counts only if a fixed matrix multiply,
++timed at the start and end of each process, varies by at most 5%. At most ten
++runs are attempted, and every attempt is written to the evidence folder,
++including invalid and crashed ones. With fewer than five valid runs the result
++is inconclusive, whatever those runs showed.
++The claim pins the SHA-256 of `deep.py`, so changing the code needs a new claim.
++
++On the target machine: commit first, run it once on an otherwise idle system,
++and commit the whole evidence folder whatever the result, including a folder left
++by an interrupted run. The script cannot show that a committed run was the only
++one made; only an independent re-run can check the result.
+ 
+ ## Status
+ 
+-Not established. On a shared one-core Intel Xeon (PyTorch 2.10.0, CUDA build
+-on CPU, H=2048, I=7168), three of five runs passed. One failed with a worst
+-error of 25%, and one with 101% after the machine's speed changed between
+-processes. Five calibration points and batch 40 were chosen after an earlier
+-three-point version had been run, so treat these figures as exploratory.
++**Not established.** It has not been run on the target machine under this
++protocol. An exploratory run on a shared one-core Intel Xeon failed: four valid
++runs with worst errors of 9.9%, 5.5%, 9.0% and 10.1%, all at batch 12. See
++`exploratory/`.
+ 
+-For comparison, worst errors in the three passing runs were 5-10% for
+-interpolation, 15-19% for the nearest calibrated batch and about 70% for time
+-proportional to batch size.
++The reference is a small matrix multiply. It may miss changes that affect only
++memory-bound work, and it cannot show that a machine was idle.
+ 
+-An earlier version reported 6% on an AMD EPYC 9V74. That figure concerned the
+-sum of operations timed one at a time, not the block, and no report file was
+-committed.
++`validate` is a separate exploratory run with five calibration points. Earlier
++versions reported 6% on an AMD EPYC 9V74; that figure concerned operations timed
++one at a time, not the block, and no report file was committed.
+ 
+-This is a measurement script for one block on one machine. It is not a
+-serving simulator or a compiler, and no GPU has been tested.
++This is linear interpolation of measured times for one block on one machine. It
++is not a performance model and not a predictor of untested hardware. No GPU has
++been tested.
+diff --git a/claim.json b/claim.json
+new file mode 100644
+index 0000000..0dfc622
+--- /dev/null
++++ b/claim.json
+@@ -0,0 +1,33 @@
++{
++  "metric": "whole_block_interp_max_rel_error",
++  "limit": 0.1,
++  "env": {
++    "H": 2048,
++    "I": 7168,
++    "DTYPE": "float32",
++    "SHARED": 0
++  },
++  "setup_contains": [
++    "AMD EPYC 9V74",
++    "torch=2.10.0",
++    "threads=1",
++    "H=2048",
++    "I=7168",
++    "dtype=float32",
++    "shared=False"
++  ],
++  "calibrate": [
++    1,
++    8,
++    48
++  ],
++  "check": [
++    12,
++    24,
++    40
++  ],
++  "runs_required": 5,
++  "max_attempts": 10,
++  "reference_tolerance": 0.05,
++  "code_sha256": "80af5f71efaae1dd32ac3bd59940ce2b58d653bfd8ffed322bb503e783f314f0"
++}
+diff --git a/deep.py b/deep.py
+index 6ff48fe..d8a3593 100644
+--- a/deep.py
++++ b/deep.py
+@@ -1,7 +1,12 @@
+ """deep.py: predict the run time of one feed-forward block at unmeasured batch sizes.
+ 
+   python3 deep.py selftest    structure and pass/fail logic; no performance claim
+-  python3 deep.py validate    the claim run; writes report.json, exit code 0 or 1
++  python3 deep.py validate    one exploratory run; writes report.json
++  python3 deep.py verify-claim claim.json evidence/
++      Re-measure a committed claim. Exit code 0 pass, 1 fail, 2 inconclusive,
++      3 refused (wrong code, machine or setup, or evidence folder not empty).
++  python3 deep.py reference-pilot claim.json [runs]
++      Show how much the reference timing varies. Prints and saves no block times.
+ 
+ The claim is about WHOLE-BLOCK time. It is calibrated at batches 1, 8, 16, 32 and 48 and
+ judged at 12, 24 and 40 (and at 8 again, as a repeat) in fresh processes. It passes
+@@ -21,10 +26,12 @@ import sys
+ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+     os.environ[_var] = "1"
+ 
++import hashlib
+ import json
+ import math
+ import platform
+ import random as pyrandom
++import re
+ import subprocess
+ import time
+ 
+@@ -180,7 +187,7 @@ def predictors(cal, b):
+     }
+ 
+ 
+-def evaluate(calibrations, checks):
++def evaluate(calibrations, checks, limit=HOLDOUT_LIMIT):
+     """Apply the pass rule. Both arguments are lists of {batch: seconds}."""
+     cal = {b: float(np.median([c[b] for c in calibrations])) for b in calibrations[0]}
+     rows = []
+@@ -194,8 +201,8 @@ def evaluate(calibrations, checks):
+         "calibrated_ms": {str(b): t * 1e3 for b, t in cal.items()},
+         "rows": rows,
+         "worst_abs_error": worst,
+-        "limit": HOLDOUT_LIMIT,
+-        "passed": worst["interpolated"] <= HOLDOUT_LIMIT,
++        "limit": limit,
++        "passed": worst["interpolated"] <= limit,
+     }
+ 
+ 
+@@ -228,17 +235,27 @@ def make_block():
+     return w, lambda b: random(b, H), setup
+ 
+ 
++def reference():
++    """Time of a fixed matrix multiply that is not part of any claim."""
++    generator = torch.Generator().manual_seed(1)
++    a = torch.rand((1024, 1024), generator=generator).to(DEVICE)
++    b = torch.rand((1024, 1024), generator=generator).to(DEVICE)
++    return measure(lambda: torch.matmul(a, b), seconds=0.3, least=7)
++
++
+ def child(batches, diagnose):
+     """One fresh process: time the whole block at each batch size."""
+     w, make_input, setup = make_block()
+     inputs = {b: make_input(b) for b in batches}
+     samples = {b: [] for b in batches}
+     order = list(batches)
++    before = reference()
+     for _ in range(ROUNDS):
+         pyrandom.shuffle(order)     # so that drift affects all batch sizes alike
+         for b in order:
+             samples[b].append(measure(lambda: ffn(inputs[b], w), seconds=0.1, least=5))
+-    out = {"setup": setup, "whole": {b: float(np.median(v)) for b, v in samples.items()}}
++    out = {"setup": setup, "pid": os.getpid(), "reference": [before, reference()],
++           "whole": {b: float(np.median(v)) for b, v in samples.items()}}
+     if diagnose:
+         out["op_share"] = {}
+         for b in batches:
+@@ -254,32 +271,52 @@ def run_child(batches, diagnose=False):
+     cp = subprocess.run(args + (["--diagnose"] if diagnose else []),
+                         text=True, capture_output=True)
+     if cp.returncode != 0:
+-        sys.stderr.write(cp.stderr)
+-        sys.exit("child process failed")
++        raise RuntimeError(f"child process failed:\n{cp.stderr[-2000:]}")
+     data = json.loads(cp.stdout.splitlines()[-1])
+     for key in ("whole", "op_share"):
+         if key in data:
+             data[key] = {int(b): v for b, v in data[key].items()}
+     if not all(math.isfinite(t) and t > 0 for t in data["whole"].values()):
+-        sys.exit("child reported an invalid timing")
++        raise RuntimeError("child reported an invalid timing")
+     return data
+ 
+ 
+-def flow(report_path):
+-    cals = [run_child(CAL_BATCHES) for _ in range(CAL_PROCESSES)]
+-    checks = [run_child(REPEAT_BATCHES, diagnose=True) for _ in range(CHECK_PROCESSES)]
+-    if len({d["setup"] for d in cals + checks}) != 1:
+-        sys.exit("setup changed between processes")
+-    report = evaluate([d["whole"] for d in cals], [d["whole"] for d in checks])
++def measure_run(calibrate, check, limit, runner=None):
++    """Calibrate and check in fresh processes. Never reads a stored result."""
++    runner = runner or run_child
++    cals = [runner(calibrate) for _ in range(CAL_PROCESSES)]
++    checks = [runner(check, diagnose=True) for _ in range(CHECK_PROCESSES)]
++    setups = {d["setup"] for d in cals + checks}
++    references = [t for d in cals + checks for t in d["reference"]]
++    report = evaluate([d["whole"] for d in cals], [d["whole"] for d in checks], limit)
+     shares = [v for d in checks for v in d["op_share"].values()]
+     report.update(calib_version=CALIB_VERSION, setup=cals[0]["setup"],
++                  setup_changed=len(setups) != 1,
++                  reference_spread=max(references) / min(references) - 1,
++                  reference_ms=[t * 1e3 for t in references],
++                  processes=[{"role": role, "pid": d.get("pid"),
++                              "reference_ms": [t * 1e3 for t in d["reference"]]}
++                             for role, group in (("calibrate", cals), ("check", checks))
++                             for d in group],
+                   calibration_runs_ms=[{str(b): t * 1e3 for b, t in d["whole"].items()}
+                                        for d in cals],
+                   op_sum_over_whole={"min": min(shares), "max": max(shares)})
+-    tmp = report_path + ".tmp"
++    return report
++
++
++def write_json(path, data):
++    tmp = path + ".tmp"
+     with open(tmp, "w", encoding="utf-8") as f:
+-        json.dump(report, f, indent=2, sort_keys=True)
+-    os.replace(tmp, report_path)
++        json.dump(data, f, indent=2, sort_keys=True)
++    os.replace(tmp, path)
++
++
++def flow(report_path):
++    report = measure_run(CAL_BATCHES, REPEAT_BATCHES, HOLDOUT_LIMIT)
++    if report["setup_changed"]:
++        sys.exit("setup changed between processes")
++    shares = report["op_sum_over_whole"].values()
++    write_json(report_path, report)
+ 
+     print(report["setup"])
+     for r in report["rows"]:
+@@ -296,6 +333,174 @@ def flow(report_path):
+     return report
+ 
+ 
++# ---- claims: a committed statement, re-measured from scratch ----
++PASS, FAIL, INCONCLUSIVE, REFUSED = 0, 1, 2, 3
++METRIC = "whole_block_interp_max_rel_error"
++CLAIM_KEYS = {"metric", "limit", "env", "setup_contains", "calibrate", "check",
++              "runs_required", "max_attempts", "reference_tolerance", "code_sha256"}
++
++
++def code_hash():
++    with open(__file__, "rb") as f:
++        return hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()
++
++
++def load_claim(path):
++    with open(path, encoding="utf-8") as f:
++        claim = json.load(f)
++    if not isinstance(claim, dict) or set(claim) != CLAIM_KEYS:
++        raise ValueError(f"claim must have exactly these keys: {sorted(CLAIM_KEYS)}")
++    if claim["metric"] != METRIC:
++        raise ValueError(f"unknown metric {claim['metric']!r}")
++    for key in ("limit", "reference_tolerance"):
++        value = claim[key]
++        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
++            raise ValueError(f"{key} must be a positive number")
++    for key in ("calibrate", "check"):
++        batches = claim[key]
++        if (not isinstance(batches, list) or not batches
++                or any(type(b) is not int or b <= 0 for b in batches)
++                or len(set(batches)) != len(batches)):
++            raise ValueError(f"{key} must be a list of distinct positive integers")
++    cal, check = claim["calibrate"], claim["check"]
++    if set(cal) & set(check) or not all(min(cal) < b < max(cal) for b in check):
++        raise ValueError("check batches must be uncalibrated and inside the range")
++    runs, attempts = claim["runs_required"], claim["max_attempts"]
++    if type(runs) is not int or type(attempts) is not int or not 1 <= runs <= attempts:
++        raise ValueError("need 1 <= runs_required <= max_attempts")
++    env = claim["env"]
++    if not isinstance(env, dict) or set(env) != {"H", "I", "DTYPE", "SHARED"}:
++        raise ValueError("env must give H, I, DTYPE and SHARED")
++    wanted = claim["setup_contains"]
++    if not isinstance(wanted, list) or not wanted or not all(
++            isinstance(w, str) and w for w in wanted):
++        raise ValueError("setup_contains must be a non-empty list of strings")
++    return claim
++
++
++def setup_missing(setup, wanted):
++    """Entries of wanted that are not whole tokens of the setup string."""
++    return [w for w in wanted
++            if not re.search(rf"(?<!\w){re.escape(w)}(?!\w)", setup)]
++
++
++def verify_claim(claim_path, out_dir, runner=None):
++    runner = runner or run_child
++    try:
++        claim = load_claim(claim_path)
++    except (OSError, ValueError) as error:
++        print(f"REFUSED: {error}")
++        return REFUSED
++    if claim["code_sha256"] != code_hash():
++        print(f"REFUSED: deep.py differs from the claim (its hash is {code_hash()})")
++        return REFUSED
++    if os.path.exists(out_dir) and os.listdir(out_dir):
++        print(f"REFUSED: {out_dir} is not empty; earlier evidence is never overwritten")
++        return REFUSED
++
++    saved = dict(os.environ)
++    os.environ.update({k: str(v) for k, v in claim["env"].items()})
++    try:
++        try:
++            setup = runner(claim["calibrate"][:1])["setup"]
++        except RuntimeError as error:
++            print(f"REFUSED: {error}")
++            return REFUSED
++        missing = setup_missing(setup, claim["setup_contains"])
++        if missing:
++            print(f"REFUSED: this setup lacks {missing}\n  {setup}")
++            return REFUSED
++
++        os.makedirs(out_dir, exist_ok=True)
++        valid, attempts = [], []
++        for attempt in range(1, claim["max_attempts"] + 1):
++            started = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
++            name = f"attempt_{attempt:02d}_{started}_{os.getpid()}.json"
++            try:
++                report = measure_run(claim["calibrate"], claim["check"],
++                                     claim["limit"], runner)
++            except RuntimeError as error:
++                # A crashed attempt is evidence too: record it and go on.
++                report = {"error": str(error)}
++                worst, spread, state = None, None, "invalid"
++            else:
++                worst = report["worst_abs_error"]["interpolated"]
++                spread = report["reference_spread"]
++                # Validity depends only on the reference and setup, never on errors.
++                usable = (not report["setup_changed"]
++                          and spread <= claim["reference_tolerance"])
++                state = ("pass" if report["passed"] else "fail") if usable else "invalid"
++            report.update(valid=state != "invalid", started_utc=started,
++                          verifier_pid=os.getpid())
++            write_json(os.path.join(out_dir, name), report)
++            attempts.append({"file": name, "state": state, "worst_error": worst})
++            detail = (f"reference spread {spread:.1%}, worst error {worst:.1%}"
++                      if worst is not None else "a process crashed")
++            print(f"attempt {attempt}: {detail} -> {state}", flush=True)
++            if state != "invalid":
++                valid.append(worst)
++                if len(valid) == claim["runs_required"]:
++                    break
++    finally:
++        os.environ.clear()
++        os.environ.update(saved)
++
++    over = sum(w > claim["limit"] for w in valid)
++    if len(valid) < claim["runs_required"]:
++        code, verdict = INCONCLUSIVE, "INCONCLUSIVE"
++    elif over:
++        code, verdict = FAIL, "FAIL"
++    else:
++        code, verdict = PASS, "PASS"
++    measured = f"{max(valid):.1%}" if valid else "nothing"
++    print(f"claimed: at most {claim['limit']:.1%}   measured: {measured} "
++          f"over {len(valid)} of {claim['runs_required']} required valid runs "
++          f"({over} over the limit, {len(attempts) - len(valid)} invalid attempts)")
++    print(f"CLAIM {verdict}")
++    write_json(os.path.join(out_dir, "verdict.json"),
++               {"verdict": verdict, "claim": claim, "setup": setup,
++                "valid_runs_over_limit": over, "valid_worst_errors": valid,
++                "attempts": attempts})
++    return code
++
++
++def reference_pilot(claim_path, runs=5, runner=None):
++    """Spread of the reference timing under the same load as a real run.
++
++    The processes do the same work as in verify-claim, but their block times
++    are thrown away unseen, so the pilot cannot show a prediction error.
++    """
++    runner = runner or run_child
++    claim = load_claim(claim_path)
++    saved = dict(os.environ)
++    os.environ.update({k: str(v) for k, v in claim["env"].items()})
++    spreads = []
++    try:
++        for number in range(1, runs + 1):
++            references, setups = [], set()
++            jobs = ([(claim["calibrate"], False)] * CAL_PROCESSES
++                    + [(claim["check"], True)] * CHECK_PROCESSES)
++            for batches, diagnose in jobs:
++                data = runner(batches, diagnose=diagnose)
++                references += data["reference"]
++                setups.add(data["setup"])
++            if number == 1:
++                setup = next(iter(setups))
++                print(setup)
++                missing = setup_missing(setup, claim["setup_contains"])
++                if missing:
++                    print(f"note: not the claimed setup, lacks {missing}")
++            spreads.append(max(references) / min(references) - 1)
++            print(f"pilot run {number}: reference spread {spreads[-1]:.1%}", flush=True)
++    finally:
++        os.environ.clear()
++        os.environ.update(saved)
++    over = sum(x > claim["reference_tolerance"] for x in spreads)
++    print(f"largest spread {max(spreads):.1%}; tolerance in claim "
++          f"{claim['reference_tolerance']:.1%}; {over} of {runs} runs would be invalid")
++    return max(spreads)
++
++
+ def selftest():
+     counts = count(1, 64, 128, 4)
+     assert [k.split(":")[1] for k in counts] == [
+@@ -326,11 +531,19 @@ def selftest():
+ 
+ if __name__ == "__main__":
+     mode, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]
+-    if mode == "selftest" and not rest:
++    if mode == "verify-claim" and len(rest) == 2:
++        sys.exit(verify_claim(*rest))
++    elif mode == "reference-pilot" and len(rest) in (1, 2):
++        runs = int(rest[1]) if len(rest) == 2 else 5
++        if runs < 1:
++            sys.exit("runs must be at least 1")
++        reference_pilot(rest[0], runs)
++    elif mode == "selftest" and not rest:
+         selftest()
+     elif mode == "validate" and not rest:
+         sys.exit(0 if flow(REPORT_FILE)["passed"] else 1)
+     elif mode == "child" and rest:
+         child([int(a) for a in rest if a != "--diagnose"], "--diagnose" in rest)
+     else:
+-        sys.exit("usage: deep.py selftest | validate")
++        sys.exit("usage: deep.py selftest | validate | verify-claim CLAIM OUTDIR "
++                 "| reference-pilot CLAIM [runs]")
+diff --git a/exploratory/README.md b/exploratory/README.md
+new file mode 100644
+index 0000000..eb0cf18
+--- /dev/null
++++ b/exploratory/README.md
+@@ -0,0 +1,24 @@
++# Exploratory runs (not evidence for the claim)
++
++## sandbox-xeon
++
++Made before any run on the target machine, on a shared one-core Intel Xeon with
++PyTorch 2.10.0 (CUDA build on CPU). It used the code of commit "Add verify-claim
++with a pinned claim" and a **modified claim**: Xeon setup and 4 required runs
++instead of 5. The claim actually used is inside `verdict.json`.
++
++Result: fail. Worst errors 9.9%, 5.5%, 9.0% and 10.1%, each at batch 12.
++
++- Every held-out prediction (36 of 36) was below the measured time, so the miss
++  is a consistent bias and not only noise.
++- Scaling time in proportion to batch size from batch 48 was about 70% low at
++  batch 8 and 34-38% low at batch 24.
++
++The measurement code has not changed since; later commits changed record
++keeping, the verdict rule for incomplete protocols and added the pilot.
++
++## Not kept
++
++Raw reports of earlier exploratory runs (the operation-sum runs, and the three-
++and five-point whole-block runs, including failures with worst errors of 25% and
++101%) were deleted during a clean-up and cannot be recovered.
+diff --git a/exploratory/sandbox-xeon/attempt_1.json b/exploratory/sandbox-xeon/attempt_1.json
+new file mode 100644
+index 0000000..0c6e126
+--- /dev/null
++++ b/exploratory/sandbox-xeon/attempt_1.json
+@@ -0,0 +1,155 @@
++{
++  "calib_version": 4,
++  "calibrated_ms": {
++    "1": 9.533644999990543,
++    "48": 49.45773500000428,
++    "8": 27.721963000004735
++  },
++  "calibration_runs_ms": [
++    {
++      "1": 9.533644999990543,
++      "48": 49.39393200000097,
++      "8": 27.616875000006758
++    },
++    {
++      "1": 8.757528000003845,
++      "48": 49.45773500000428,
++      "8": 28.108218999989276
++    },
++    {
++      "1": 9.687679999998977,
++      "48": 50.429755000010346,
++      "8": 27.721963000004735
++    }
++  ],
++  "limit": 0.1,
++  "op_sum_over_whole": {
++    "max": 0.8954480243989776,
++    "min": 0.484323475100495
++  },
++  "passed": true,
++  "reference_ms": [
++    11.808084999998414,
++    11.918788999992103,
++    11.880470999997783,
++    11.935922999995796,
++    11.932853999994109,
++    12.14503500000319,
++    11.915710000010904,
++    11.946523999995406,
++    11.987308999991342,
++    11.87459899998089,
++    12.014476000018703,
++    12.007420000003322
++  ],
++  "reference_spread": 0.02853553306948764,
++  "rows": [
++    {
++      "batch": 12,
++      "check": 1,
++      "error": {
++        "interpolated": -0.07783299883587946,
++        "nearest": -0.14487982772450247,
++        "proportional": -0.6186028847095681
++      },
++      "held_out": true,
++      "measured_ms": 32.41879200000142
++    },
++    {
++      "batch": 24,
++      "check": 1,
++      "error": {
++        "interpolated": -0.0758161655335825,
++        "nearest": -0.2964631249188632,
++        "proportional": -0.3724228632278307
++      },
++      "held_out": true,
++      "measured_ms": 39.40371000000198
++    },
++    {
++      "batch": 40,
++      "check": 1,
++      "error": {
++        "interpolated": -0.041070447508802954,
++        "nearest": 0.051338356987977285,
++        "proportional": -0.12388470251001893
++      },
++      "held_out": true,
++      "measured_ms": 47.04264300001171
++    },
++    {
++      "batch": 12,
++      "check": 2,
++      "error": {
++        "interpolated": -0.07761070099157252,
++        "nearest": -0.14467369220818027,
++        "proportional": -0.6185109450105257
++      },
++      "held_out": true,
++      "measured_ms": 32.410979000019324
++    },
++    {
++      "batch": 24,
++      "check": 2,
++      "error": {
++        "interpolated": -0.08208412534340037,
++        "nearest": -0.3012346224210667,
++        "proportional": -0.3766791898634503
++      },
++      "held_out": true,
++      "measured_ms": 39.67277699999272
++    },
++    {
++      "batch": 40,
++      "check": 2,
++      "error": {
++        "interpolated": -0.07415219723958766,
++        "nearest": 0.015068630689631712,
++        "proportional": -0.15410947442530676
++      },
++      "held_out": true,
++      "measured_ms": 48.723537999990185
++    },
++    {
++      "batch": 12,
++      "check": 3,
++      "error": {
++        "interpolated": -0.0985191677089392,
++        "nearest": -0.1640619935015477,
++        "proportional": -0.6271584338938656
++      },
++      "held_out": true,
++      "measured_ms": 33.16270200002691
++    },
++    {
++      "batch": 24,
++      "check": 3,
++      "error": {
++        "interpolated": -0.08548217301206962,
++        "nearest": -0.30382139330910385,
++        "proportional": -0.378986671283259
++      },
++      "held_out": true,
++      "measured_ms": 39.820187999993095
++    },
++    {
++      "batch": 40,
++      "check": 3,
++      "error": {
++        "interpolated": -0.07057066329806072,
++        "nearest": 0.018995304969092075,
++        "proportional": -0.15083724585908986
++      },
++      "held_out": true,
++      "measured_ms": 48.535783000005495
++    }
++  ],
++  "setup": "device=CPU cpu=Intel(R) Xeon(R) Processor platform=Linux x86_64 torch=2.10.0+cu128 threads=1 H=2048 I=7168 dtype=float32 shared=False",
++  "setup_changed": false,
++  "valid": true,
++  "worst_abs_error": {
++    "interpolated": 0.0985191677089392,
++    "nearest": 0.30382139330910385,
++    "proportional": 0.6271584338938656
++  }
++}
+\ No newline at end of file
+diff --git a/exploratory/sandbox-xeon/attempt_2.json b/exploratory/sandbox-xeon/attempt_2.json
+new file mode 100644
+index 0000000..11c04af
+--- /dev/null
++++ b/exploratory/sandbox-xeon/attempt_2.json
+@@ -0,0 +1,155 @@
++{
++  "calib_version": 4,
++  "calibrated_ms": {
++    "1": 10.27685299999348,
++    "48": 51.59493599998655,
++    "8": 28.872000999996317
++  },
++  "calibration_runs_ms": [
++    {
++      "1": 10.357045000006337,
++      "48": 52.29308099998775,
++      "8": 28.872000999996317
++    },
++    {
++      "1": 10.27685299999348,
++      "48": 51.59493599998655,
++      "8": 29.280981999988853
++    },
++    {
++      "1": 9.812232000001586,
++      "48": 51.18651699999077,
++      "8": 28.804288999992878
++    }
++  ],
++  "limit": 0.1,
++  "op_sum_over_whole": {
++    "max": 0.8572116777891805,
++    "min": 0.4271449393723279
++  },
++  "passed": true,
++  "reference_ms": [
++    11.915865000020176,
++    11.939624000007143,
++    11.992512999995597,
++    11.96373999999878,
++    11.933932000005143,
++    11.992857999985063,
++    11.937213999999585,
++    11.907500000006621,
++    11.924566999994113,
++    11.770885000004228,
++    11.72391299999731,
++    11.856960999978128
++  ],
++  "reference_spread": 0.022939866577636137,
++  "rows": [
++    {
++      "batch": 12,
++      "check": 1,
++      "error": {
++        "interpolated": -0.05453010706006389,
++        "nearest": -0.12351176571258238,
++        "proportional": -0.6084237947968493
++      },
++      "held_out": true,
++      "measured_ms": 32.940545999991855
++    },
++    {
++      "batch": 24,
++      "check": 1,
++      "error": {
++        "interpolated": -0.04218596171221545,
++        "nearest": -0.2715186536965477,
++        "proportional": -0.3490934618678585
++      },
++      "held_out": true,
++      "measured_ms": 39.63313700000981
++    },
++    {
++      "batch": 40,
++      "check": 1,
++      "error": {
++        "interpolated": -0.008047029649223436,
++        "nearest": 0.08776557683466657,
++        "proportional": -0.09352868597111119
++      },
++      "held_out": true,
++      "measured_ms": 47.43203600000356
++    },
++    {
++      "batch": 12,
++      "check": 2,
++      "error": {
++        "interpolated": -0.026249113536555124,
++        "nearest": -0.09729415871905245,
++        "proportional": -0.5967109267235198
++      },
++      "held_out": true,
++      "measured_ms": 31.98384199998827
++    },
++    {
++      "batch": 24,
++      "check": 2,
++      "error": {
++        "interpolated": -0.025863723682507334,
++        "nearest": -0.25910450495863313,
++        "proportional": -0.3380012758841594
++      },
++      "held_out": true,
++      "measured_ms": 38.969059999999445
++    },
++    {
++      "batch": 40,
++      "check": 2,
++      "error": {
++        "interpolated": -0.011717976187385681,
++        "nearest": 0.08374005405489071,
++        "proportional": -0.09688328828759096
++      },
++      "held_out": true,
++      "measured_ms": 47.60822099999018
++    },
++    {
++      "batch": 12,
++      "check": 3,
++      "error": {
++        "interpolated": -0.030670549342677322,
++        "nearest": -0.10139300574914967,
++        "proportional": -0.5985421104211064
++      },
++      "held_out": true,
++      "measured_ms": 32.12973099999772
++    },
++    {
++      "batch": 24,
++      "check": 3,
++      "error": {
++        "interpolated": -0.03422927928761743,
++        "nearest": -0.26546706696563926,
++        "proportional": -0.34368629888529234
++      },
++      "held_out": true,
++      "measured_ms": 39.30661199999008
++    },
++    {
++      "batch": 40,
++      "check": 3,
++      "error": {
++        "interpolated": -0.009397849738144393,
++        "nearest": 0.086284281211644,
++        "proportional": -0.09476309899029667
++      },
++      "held_out": true,
++      "measured_ms": 47.49671600001193
++    }
++  ],
++  "setup": "device=CPU cpu=Intel(R) Xeon(R) Processor platform=Linux x86_64 torch=2.10.0+cu128 threads=1 H=2048 I=7168 dtype=float32 shared=False",
++  "setup_changed": false,
++  "valid": true,
++  "worst_abs_error": {
++    "interpolated": 0.05453010706006389,
++    "nearest": 0.2715186536965477,
++    "proportional": 0.6084237947968493
++  }
++}
+\ No newline at end of file
+diff --git a/exploratory/sandbox-xeon/attempt_3.json b/exploratory/sandbox-xeon/attempt_3.json
+new file mode 100644
+index 0000000..71b2d43
+--- /dev/null
++++ b/exploratory/sandbox-xeon/attempt_3.json
+@@ -0,0 +1,155 @@
++{
++  "calib_version": 4,
++  "calibrated_ms": {
++    "1": 9.162856000017428,
++    "48": 49.68313200001262,
++    "8": 27.774708000009696
++  },
++  "calibration_runs_ms": [
++    {
++      "1": 9.8251009999899,
++      "48": 51.21464499998751,
++      "8": 28.591685000009193
++    },
++    {
++      "1": 9.162856000017428,
++      "48": 49.68313200001262,
++      "8": 27.774708000009696
++    },
++    {
++      "1": 9.029965999985734,
++      "48": 49.58971600001405,
++      "8": 27.742337999995925
++    }
++  ],
++  "limit": 0.1,
++  "op_sum_over_whole": {
++    "max": 0.8497009638895162,
++    "min": 0.5152588250570663
++  },
++  "passed": true,
++  "reference_ms": [
++    11.817691000004515,
++    11.70428699998638,
++    11.806065000001809,
++    11.877980999997817,
++    11.866080000004331,
++    11.789625999995224,
++    11.856031999997185,
++    11.826385000006212,
++    11.85316000001535,
++    11.839831000003187,
++    11.931250000003502,
++    11.872890000006464
++  ],
++  "reference_spread": 0.019391441786875685,
++  "rows": [
++    {
++      "batch": 12,
++      "check": 1,
++      "error": {
++        "interpolated": -0.06220062247543168,
++        "nearest": -0.13076504433814573,
++        "proportional": -0.6112802064277512
++      },
++      "held_out": true,
++      "measured_ms": 31.953049999998484
++    },
++    {
++      "batch": 24,
++      "check": 1,
++      "error": {
++        "interpolated": -0.08157718837438865,
++        "nearest": -0.3018536527099148,
++        "proportional": -0.37558124593554953
++      },
++      "held_out": true,
++      "measured_ms": 39.78350400001318
++    },
++    {
++      "batch": 40,
++      "check": 1,
++      "error": {
++        "interpolated": -0.04475097094900049,
++        "nearest": 0.04764343164763374,
++        "proportional": -0.12696380696030518
++      },
++      "held_out": true,
++      "measured_ms": 47.4237040000105
++    },
++    {
++      "batch": 12,
++      "check": 2,
++      "error": {
++        "interpolated": -0.08986422900726532,
++        "nearest": -0.15640610827296952,
++        "proportional": -0.6227468289039819
++      },
++      "held_out": true,
++      "measured_ms": 32.92426400000181
++    },
++    {
++      "batch": 24,
++      "check": 2,
++      "error": {
++        "interpolated": -0.08176769671738227,
++        "nearest": -0.30199846913009265,
++        "proportional": -0.37571076904915823
++      },
++      "held_out": true,
++      "measured_ms": 39.791758000006894
++    },
++    {
++      "batch": 40,
++      "check": 2,
++      "error": {
++        "interpolated": -0.07505848077507604,
++        "nearest": 0.014404493283647124,
++        "proportional": -0.15466292226362732
++      },
++      "held_out": true,
++      "measured_ms": 48.97763400001054
++    },
++    {
++      "batch": 12,
++      "check": 3,
++      "error": {
++        "interpolated": -0.07621328824425522,
++        "nearest": -0.14375321558263832,
++        "proportional": -0.6170884855497016
++      },
++      "held_out": true,
++      "measured_ms": 32.43773699998087
++    },
++    {
++      "batch": 24,
++      "check": 3,
++      "error": {
++        "interpolated": -0.07805622023315184,
++        "nearest": -0.29917716099432,
++        "proportional": -0.37318740454569976
++      },
++      "held_out": true,
++      "measured_ms": 39.631568000004336
++    },
++    {
++      "batch": 40,
++      "check": 3,
++      "error": {
++        "interpolated": -0.07706264052794021,
++        "nearest": 0.012206485500120268,
++        "proportional": -0.15649459541656652
++      },
++      "held_out": true,
++      "measured_ms": 49.08398899999611
++    }
++  ],
++  "setup": "device=CPU cpu=Intel(R) Xeon(R) Processor platform=Linux x86_64 torch=2.10.0+cu128 threads=1 H=2048 I=7168 dtype=float32 shared=False",
++  "setup_changed": false,
++  "valid": true,
++  "worst_abs_error": {
++    "interpolated": 0.08986422900726532,
++    "nearest": 0.30199846913009265,
++    "proportional": 0.6227468289039819
++  }
++}
+\ No newline at end of file
+diff --git a/exploratory/sandbox-xeon/attempt_4.json b/exploratory/sandbox-xeon/attempt_4.json
+new file mode 100644
+index 0000000..f8a0f65
+--- /dev/null
++++ b/exploratory/sandbox-xeon/attempt_4.json
+@@ -0,0 +1,155 @@
++{
++  "calib_version": 4,
++  "calibrated_ms": {
++    "1": 9.907671999997092,
++    "48": 50.15934600001515,
++    "8": 27.49878699998476
++  },
++  "calibration_runs_ms": [
++    {
++      "1": 10.178705000015498,
++      "48": 52.28960699997742,
++      "8": 27.49878699998476
++    },
++    {
++      "1": 9.696423999997705,
++      "48": 50.15934600001515,
++      "8": 26.589370000010604
++    },
++    {
++      "1": 9.907671999997092,
++      "48": 49.01696100000663,
++      "8": 28.199375000014015
++    }
++  ],
++  "limit": 0.1,
++  "op_sum_over_whole": {
++    "max": 0.9221465617723512,
++    "min": 0.5668397878299635
++  },
++  "passed": false,
++  "reference_ms": [
++    12.049920000009706,
++    11.92081300001746,
++    11.915160000000924,
++    11.962803999978178,
++    12.032890999989831,
++    11.977843000011035,
++    11.956767000015134,
++    11.897336000004088,
++    12.024403999987499,
++    11.912900999959675,
++    11.929379000036988,
++    11.923351999996612
++  ],
++  "reference_spread": 0.012825055962575549,
++  "rows": [
++    {
++      "batch": 12,
++      "check": 1,
++      "error": {
++        "interpolated": -0.10097805284453187,
++        "nearest": -0.16942235790702243,
++        "proportional": -0.6212448268205294
++      },
++      "held_out": true,
++      "measured_ms": 33.10802699996884
++    },
++    {
++      "batch": 24,
++      "check": 1,
++      "error": {
++        "interpolated": -0.0846794184659938,
++        "nearest": -0.31159373106141475,
++        "proportional": -0.3721539747864312
++      },
++      "held_out": true,
++      "measured_ms": 39.94557900000473
++    },
++    {
++      "batch": 40,
++      "check": 1,
++      "error": {
++        "interpolated": -0.052351201448421314,
++        "nearest": 0.04177789441898372,
++        "proportional": -0.13185175465084686
++      },
++      "held_out": true,
++      "measured_ms": 48.14783099999431
++    },
++    {
++      "batch": 12,
++      "check": 2,
++      "error": {
++        "interpolated": -0.09029860460259853,
++        "nearest": -0.15955595701691705,
++        "proportional": -0.6167456082184332
++      },
++      "held_out": true,
++      "measured_ms": 32.71935499998335
++    },
++    {
++      "batch": 24,
++      "check": 2,
++      "error": {
++        "interpolated": -0.09712893603936346,
++        "nearest": -0.3209569269904361,
++        "proportional": -0.38069347480637716
++      },
++      "held_out": true,
++      "measured_ms": 40.49638099996855
++    },
++    {
++      "batch": 40,
++      "check": 2,
++      "error": {
++        "interpolated": -0.06418688436785525,
++        "nearest": 0.028766583847319893,
++        "proportional": -0.14269451346056672
++      },
++      "held_out": true,
++      "measured_ms": 48.75678000001926
++    },
++    {
++      "batch": 12,
++      "check": 3,
++      "error": {
++        "interpolated": -0.09591160657044473,
++        "nearest": -0.16474163013009036,
++        "proportional": -0.6191103486334084
++      },
++      "held_out": true,
++      "measured_ms": 32.922492000011516
++    },
++    {
++      "batch": 24,
++      "check": 3,
++      "error": {
++        "interpolated": -0.07962210220282817,
++        "nearest": -0.3077901585319589,
++        "proportional": -0.368685008854566
++      },
++      "held_out": true,
++      "measured_ms": 39.72608499998387
++    },
++    {
++      "batch": 40,
++      "check": 3,
++      "error": {
++        "interpolated": -0.06266973552254274,
++        "nearest": 0.03043442971174315,
++        "proportional": -0.14130464190688075
++      },
++      "held_out": true,
++      "measured_ms": 48.67786300002308
++    }
++  ],
++  "setup": "device=CPU cpu=Intel(R) Xeon(R) Processor platform=Linux x86_64 torch=2.10.0+cu128 threads=1 H=2048 I=7168 dtype=float32 shared=False",
++  "setup_changed": false,
++  "valid": true,
++  "worst_abs_error": {
++    "interpolated": 0.10097805284453187,
++    "nearest": 0.3209569269904361,
++    "proportional": 0.6212448268205294
++  }
++}
+\ No newline at end of file
+diff --git a/exploratory/sandbox-xeon/verdict.json b/exploratory/sandbox-xeon/verdict.json
+new file mode 100644
+index 0000000..a8d0085
+--- /dev/null
++++ b/exploratory/sandbox-xeon/verdict.json
+@@ -0,0 +1,38 @@
++{
++  "claim": {
++    "calibrate": [
++      1,
++      8,
++      48
++    ],
++    "check": [
++      12,
++      24,
++      40
++    ],
++    "code_sha256": "e5a830c8d0da821be3881f542535172a384d037c3a12700167acd0c7e37e784b",
++    "env": {
++      "DTYPE": "float32",
++      "H": 2048,
++      "I": 7168,
++      "SHARED": 0
++    },
++    "limit": 0.1,
++    "max_attempts": 4,
++    "metric": "whole_block_interp_max_rel_error",
++    "reference_tolerance": 0.05,
++    "runs_required": 4,
++    "setup_contains": [
++      "Intel(R) Xeon(R)",
++      "H=2048",
++      "I=7168"
++    ]
++  },
++  "valid_worst_errors": [
++    0.0985191677089392,
++    0.05453010706006389,
++    0.08986422900726532,
++    0.10097805284453187
++  ],
++  "verdict": "FAIL"
++}
+\ No newline at end of file
+diff --git a/test_claim.py b/test_claim.py
+new file mode 100644
+index 0000000..1be70c2
+--- /dev/null
++++ b/test_claim.py
+@@ -0,0 +1,134 @@
++"""Tests for verify-claim. Timings are faked except in the last test."""
++import contextlib
++import io
++import json
++import os
++import tempfile
++import unittest
++
++import deep
++
++SETUP = ("device=CPU cpu=AMD EPYC 9V74 80-Core Processor platform=Linux x86_64 "
++         "torch=2.10.0+cpu threads=1 H=2048 I=7168 dtype=float32 shared=False")
++
++
++def fake(error=lambda run: 0.0, drift=lambda run: 0.0, setup=SETUP,
++         crash=lambda run: False):
++    """A runner with linear timings; error and drift depend on the run number."""
++    calls = {"n": -1}
++    per_run = deep.CAL_PROCESSES + deep.CHECK_PROCESSES
++
++    def runner(batches, diagnose=False):
++        run = calls["n"] // per_run + 1 if calls["n"] >= 0 else 0
++        last = calls["n"] % per_run == per_run - 1
++        calls["n"] += 1
++        if diagnose and last and crash(run):
++            raise RuntimeError("child process failed")
++        factor = 1 + (error(run) if diagnose else 0)
++        return {"setup": setup,
++                "reference": [0.03, 0.03 * (1 + (drift(run) if diagnose else 0))],
++                "whole": {b: (0.01 + 0.001 * b) * factor for b in batches},
++                "op_share": {b: 0.8 for b in batches}}
++
++    return runner
++
++
++class VerifyClaim(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        with open(os.path.join(os.path.dirname(os.path.abspath(deep.__file__)),
++                               "claim.json"), encoding="utf-8") as f:
++            self.claim = json.load(f)
++        self.claim["code_sha256"] = deep.code_hash()
++
++    def verify(self, runner=None, folder="out", **changes):
++        path = os.path.join(self.tmp.name, "claim.json")
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump({**self.claim, **changes}, f)
++        self.out = os.path.join(self.tmp.name, folder)
++        return deep.verify_claim(path, self.out, runner)
++
++    def test_committed_claim_matches_the_code(self):
++        with open("claim.json", encoding="utf-8") as f:
++            self.assertEqual(json.load(f)["code_sha256"], deep.code_hash())
++
++    def test_good_timings_pass(self):
++        self.assertEqual(self.verify(fake()), deep.PASS)
++        self.assertEqual(len(os.listdir(self.out)), 6)
++
++    def test_one_bad_run_fails(self):
++        runner = fake(error=lambda run: 0.2 if run == 3 else 0.0)
++        self.assertEqual(self.verify(runner), deep.FAIL)
++
++    def test_drifting_run_is_replaced_not_scored(self):
++        runner = fake(error=lambda run: 1.0 if run == 2 else 0.0,
++                      drift=lambda run: 1.0 if run == 2 else 0.0)
++        self.assertEqual(self.verify(runner), deep.PASS)
++        self.assertEqual(len(os.listdir(self.out)), 7)
++
++    def test_an_incomplete_protocol_is_never_a_verdict(self):
++        # Two valid runs, one of them over the limit, then only drift.
++        runner = fake(error=lambda run: 1.0 if run == 1 else 0.0,
++                      drift=lambda run: 1.0 if run > 2 else 0.0)
++        self.assertEqual(self.verify(runner), deep.INCONCLUSIVE)
++        with open(os.path.join(self.out, "verdict.json"), encoding="utf-8") as f:
++            verdict = json.load(f)
++        self.assertEqual(verdict["valid_runs_over_limit"], 1)
++        self.assertEqual(len(verdict["attempts"]), 10)
++
++    def test_crashed_attempt_is_recorded(self):
++        self.assertEqual(self.verify(fake(crash=lambda run: run == 2)), deep.PASS)
++        with open(os.path.join(self.out, "verdict.json"), encoding="utf-8") as f:
++            attempts = json.load(f)["attempts"]
++        self.assertEqual([a["state"] for a in attempts].count("invalid"), 1)
++        self.assertEqual(len(os.listdir(self.out)), 7)
++
++    def test_pilot_shows_reference_spread_and_no_block_times(self):
++        path = os.path.join(self.tmp.name, "claim.json")
++        with open(path, "w", encoding="utf-8") as f:
++            json.dump(self.claim, f)
++        printed = io.StringIO()
++        with contextlib.redirect_stdout(printed):
++            worst = deep.reference_pilot(
++                path, 2, fake(drift=lambda run: 0.08, error=lambda run: 1.0))
++        self.assertAlmostEqual(worst, 0.08)
++        self.assertIn("2 of 2 runs would be invalid", printed.getvalue())
++        self.assertNotIn("error", printed.getvalue())
++        self.assertEqual(os.listdir(self.tmp.name), ["claim.json"])
++
++    def test_bad_timings_without_drift_are_not_excused(self):
++        self.assertEqual(self.verify(fake(error=lambda run: 1.0)), deep.FAIL)
++
++    def test_too_few_valid_runs_is_inconclusive(self):
++        runner = fake(drift=lambda run: 1.0 if run > 2 else 0.0)
++        self.assertEqual(self.verify(runner), deep.INCONCLUSIVE)
++
++    def test_wrong_machine_setup_or_code_is_refused(self):
++        for setup in (SETUP.replace("9V74", "7763"),
++                      SETUP.replace("H=2048", "H=20480"),
++                      SETUP.replace("torch=2.10.0", "torch=2.1.0")):
++            with self.subTest(setup=setup):
++                self.assertEqual(self.verify(fake(setup=setup)), deep.REFUSED)
++        self.assertEqual(self.verify(fake(), code_sha256="0" * 64), deep.REFUSED)
++
++    def test_evidence_is_not_overwritten(self):
++        self.assertEqual(self.verify(fake(error=lambda run: 1.0)), deep.FAIL)
++        self.assertEqual(self.verify(fake()), deep.REFUSED)
++
++    def test_malformed_claims_are_refused(self):
++        for changes in ({"limit": 0}, {"check": [8]}, {"check": [96]},
++                        {"runs_required": 11}, {"metric": "other"}):
++            with self.subTest(changes=changes):
++                self.assertEqual(self.verify(fake(), **changes), deep.REFUSED)
++
++    def test_false_claim_fails_on_real_measurements(self):
++        code = self.verify(
++            env={"H": 64, "I": 128, "DTYPE": "float32", "SHARED": 0},
++            setup_contains=["threads=1", "H=64", "I=128"], limit=1e-9,
++            runs_required=1, max_attempts=1, reference_tolerance=100)
++        self.assertEqual(code, deep.FAIL)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
